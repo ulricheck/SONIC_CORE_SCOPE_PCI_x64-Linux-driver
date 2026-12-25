@@ -247,6 +247,24 @@ class MidiDevices(unittest.TestCase):
         self.assertEqual(g.dsp_load(), before)
         g.rack.dsp[2].dm.free(block)
 
+    def test_heap_goes_back_to_an_earlier_state(self):
+        import pulsar_modules as pm
+        h = pm.Heap(0x100, 20000)
+        got = [h.alloc(5) for _ in range(3000)]
+        for a in got[::3]:
+            h.free(a)
+        shared = h.alloc_fixed(got[1], 5)
+        self.assertEqual(shared, got[1])
+        state, twin = h.save(), pm.Heap(0x100, 20000)
+        twin.restore(state)
+        for a in got[1::3]:
+            h.free(a)
+        h.alloc(4000)
+        h.restore(state)
+        self.assertEqual(h.save(), state)
+        tail = [[x.alloc(n) for n in (3, 5, 11, 900)] for x in (h, twin)]
+        self.assertEqual(tail[0], tail[1])
+
     def test_licence_is_asked_for_everything_in_the_file(self):
         import pulsar_license as plic
         import pulsar_modules as pm

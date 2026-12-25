@@ -78,6 +78,22 @@ class Heap:
     def __init__(self, start, size):
         self.head = _Block(start, size)
 
+    def save(self):
+        """The whole state, for restore(): blocks from the head on."""
+        out, b = [], self.head
+        while True:
+            out.append((b.start, b.len, b.use))
+            b = b.next
+            if b is self.head:
+                return out
+
+    def restore(self, state):
+        blocks = [_Block(a, n) for a, n, _ in state]
+        for i, b in enumerate(blocks):
+            b.use = state[i][2]
+            b.prev, b.next = blocks[i - 1], blocks[(i + 1) % len(blocks)]
+        self.head = blocks[0]
+
     def alloc(self, n):
         if n < 1:
             return -1
@@ -506,6 +522,20 @@ class PlutoDsp:
 
     # ---- allocation, pluto vt+0xa0 FUN_10c3dff0 [C]
     def _allocate(self, mod):
+        """All or nothing: a module that does not fit leaves no reservation behind (nothing was sent to the DSP yet)."""
+        heaps = [(h, h.save()) for h in (self.pm, self.dm)]
+        libs = [(e, dict(e.addr), e.use) for e in self.libtab]
+        try:
+            self._reserve(mod)
+        except Exception:
+            for h, state in heaps:
+                h.restore(state)
+            self.libtab[:] = [e for e, _, _ in libs]
+            for e, addr, use in libs:
+                e.addr, e.use = addr, use
+            raise
+
+    def _reserve(self, mod):
         c = mod.cls
         c.resolve_libs(self.os, self.libraries())
         if c.missing:
