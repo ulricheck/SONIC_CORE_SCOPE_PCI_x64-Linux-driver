@@ -1172,7 +1172,7 @@ class Graph:
             j = out - smod.cls.numAsyncOut
             if j < 0:
                 raise GraphError("%s: delay input fed by an async output" % info["key"])
-            addr, ops = self.rack.dsp[smod.dsp].alloc_sync_output(smod, j)
+            addr, ops = self.rack.share_sync_output(smod, j)
             self.execute(ops)
             for c in p["consts"]:
                 if c["key"] == info["key"]:
