@@ -224,6 +224,12 @@ class ClockSource(unittest.TestCase):
             self.assertEqual(self.switch(b, "plate%d" % code)["source"], "plate%d" % code)
             self.assertEqual(b.words, [(0x400 | code, 0, False)])
 
+    def test_controls_tell_the_cable_from_the_own_crystal(self):
+        for source, word, bit in (("bus48", 0x402, 0x1000), ("own44", 0x404, 0)):
+            b = self.card()
+            self.assertEqual(self.switch(b, source)["source"], source)
+            self.assertEqual(b.words, [(word, bit, False)])
+
     def test_dead_source_returns_to_the_own_clock(self):
         b = self.card(runs=lambda b: not b.shadow[5] & 0x1000)
         r = self.switch(b, "bus")
@@ -237,6 +243,23 @@ class ClockSource(unittest.TestCase):
                 raise pl.LoaderError("timeout")
             return True
         self.assertEqual(self.switch(self.card(runs=runs), "bus")["source"], "internal")
+
+    def test_dsps_are_only_asked_while_the_clock_runs(self):
+        """The simulated card answers without a clock, a real one does not."""
+        b = self.card()
+        ask = b.sysmsg
+
+        def sysmsg(*a):
+            if not b.shadow[0] & 0x10:
+                raise pl.LoaderError("asked a DSP without a clock")
+            return ask(*a)
+        b.sysmsg = sysmsg
+        self.switch(b, "bus")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            b.clock_source("internal", 48000)
+        self.assertNotIn("without a clock", out.getvalue())
+        self.assertEqual(b.words[-1][:2], (0x402, 0))
 
     def test_error_while_switching_returns_to_the_own_clock(self):
         b = self.card()
