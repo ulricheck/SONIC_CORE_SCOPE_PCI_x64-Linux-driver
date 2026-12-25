@@ -138,6 +138,38 @@ class Probe(unittest.TestCase):
         self.assertEqual(card.trace.getvalue(), "")
 
 
+class Peek(unittest.TestCase):
+    """Questions to DSPs that already run."""
+
+    def peek(self, card, resource="/dev/snd/given", dsps=range(14)):
+        out = io.StringIO()
+        a = argparse.Namespace(resource=resource, dry_run=False, log=None, dsp_dir=DSP_DIR, verbose=False,
+                               dsp=list(dsps), sym=["dspID"], repeat=1)
+        with contextlib.redirect_stdout(out):
+            rc = pl.cmd_peek(a, card)
+        return rc, out.getvalue()
+
+    def test_asks_an_untested_card_without_resetting_it(self):
+        card = ProbedCard(boards.SCOPE)
+        rc, text = self.peek(card)
+        self.assertFalse(rc)
+        self.assertEqual(text.count("dspID"), 14, text)
+        written = {int(l.split()[1], 16) for l in card.trace.getvalue().splitlines()}
+        self.assertEqual({a for a in written if a < 0x80000}, {0x0C})      # only the FIFO write index
+
+    def test_goes_on_after_a_silent_dsp(self):
+        rc, text = self.peek(ProbedCard(boards.SCOPE, dead=9))
+        self.assertEqual(rc, 1)
+        self.assertEqual(text.count("= 0x"), 13, text)
+        self.assertRegex(text, "DSP9: .*timeout")
+
+    def test_untested_card_must_be_named(self):
+        card = ProbedCard(boards.SCOPE)
+        with self.assertRaises(pl.LoaderError):
+            self.peek(card, None)
+        self.assertEqual(card.trace.getvalue(), "")
+
+
 class Find(unittest.TestCase):
     def test_skips_cards_that_cannot_be_booted(self):
         with tempfile.TemporaryDirectory() as root:

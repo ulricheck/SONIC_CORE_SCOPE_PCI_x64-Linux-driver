@@ -727,10 +727,10 @@ def cmd_dump(args):
     print("dumped regs + SRAM to %s" % out)
 
 
-def cmd_peek(args):
-    """GetValue on DSPs that are already running (after a successful boot)."""
-    bar = open_bar(args)
-    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run)
+def cmd_peek(args, bar=None):
+    """GetValue on DSPs that are already running (after a successful boot or probe). Resets nothing."""
+    bar = bar or open_bar(args)
+    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run, untested=bool(args.resource))
     b.fifo_init(bar.rd(3))                 # continue from the card's current write index
     b.state = [2] * b.type.num_dsp
     allsyms = {}
@@ -738,14 +738,18 @@ def cmd_peek(args):
         obj, _ = sc_decode.load(b.type.os_image(args.dsp_dir, dsp))
         allsyms[dsp] = {s.name: s.value for s in obj.symbols if s.scnum > 0}
         b.sysmsg_addr[dsp] = allsyms[dsp]["sysMsg"]
+    bad = 0
     for rep in range(args.repeat):
         if rep:
             time.sleep(1.0)
             print("--- %d s later" % rep)
-        _peek_once(b, args, allsyms)
+        bad += _peek_once(b, args, allsyms)
+    return 1 if bad else 0
 
 
 def _peek_once(b, args, allsyms):
+    """Prints every value; a DSP that does not answer is reported and skipped. Returns the number of those."""
+    bad = 0
     for dsp in args.dsp:
         syms = allsyms[dsp]
         for name in args.sym:
@@ -758,7 +762,13 @@ def _peek_once(b, args, allsyms):
             if addr is None:
                 print("DSP%d: %-14s (no such symbol)" % (dsp, name))
                 continue
-            print("DSP%d: %-14s @0x%05x = 0x%08x" % (dsp, name, addr, b.get_value(dsp, addr)))
+            try:
+                print("DSP%d: %-14s @0x%05x = 0x%08x" % (dsp, name, addr, b.get_value(dsp, addr)))
+            except LoaderError as e:
+                print("DSP%d: %-14s %s" % (dsp, name, e))
+                bad += 1
+                break
+    return bad
 
 
 def cmd_clock(args):
