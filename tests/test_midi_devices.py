@@ -33,10 +33,7 @@ class MidiDevices(unittest.TestCase):
         g = pulsard.Graph(b, tb.DSP_DIR, 44100, handles)
         g.devices_dir = DEVICES
         g.midi_dsp = 2
-        import pulsar_midi
-        mod, ops, _ = pulsar_midi.midi_source_ops(g.rack, 2, tb.DSP_DIR)
-        g.execute(ops)
-        g.add_node("module", "PC MIDI In", mod, fixed=True, nid="pc_midi")
+        g.start_midi(2, client=False)
         if licence:
             g.set_licence(Lic())
         return g
@@ -137,11 +134,9 @@ class MidiDevices(unittest.TestCase):
             g.load_device(BIG)
         with self.assertRaisesRegex(pulsard.GraphError, "one DSP"):
             g.load_device(EZ, voices=16)
-        with self.assertRaisesRegex(pulsard.GraphError, "DSP2"):
-            g.load_device(EZ, dsp=3)
         first = g.load_device(MINI)
         with self.assertRaisesRegex(pulsard.GraphError, "one DSP"):
-            g.load_device(MINI, voices=2)
+            g.load_device(MINI, voices=2, dsp=2)
         g.unload(first)
         self.assertEqual(g.dsp_load(), before)
 
@@ -178,6 +173,79 @@ class MidiDevices(unittest.TestCase):
             self.assertEqual(g.wires[(devs[1], 0)], ("pc_midi", 0))
             g.unload(devs[1])
             self.assertEqual(g.dsp_load(), before)
+
+    def test_synths_on_other_dsps_get_their_own_midi_input(self):
+        g = self.graph()
+        before = g.dsp_load()
+        sent, run = [], g.execute
+        g.execute = lambda ops: (sent.extend(ops), run(ops))
+        devs = {d: g.load_device(MINI, dsp=d) for d in (2, 3, 9)}
+        for n in devs.values():
+            g.connect("pc_midi", 0, n, 0)
+        for d, n in devs.items():
+            self.assertEqual({g.nodes[x].dsp for x in g.nodes[n].dev["inner"].values()}, {d})
+            self.assertEqual(g.wires[n, 0], ("pc_midi", 0))
+            (reader, i), = g._dst_eps(n, 0)
+            m = g.nodes[reader].mod
+            pad = m.seg_mod + m.cls.off_input(i)
+            word = [op for op in sent if op[0] == "set" and op[1:3] == (d, pad)][-1][3]
+            src = g.midi_fifo.fifos[d].mod
+            self.assertEqual((src.dsp, word), (d, src.seg_mod + src.cls.off_async_out(0)))
+        self.assertEqual([n for n in g.status()["nodes"] if n["title"] == "PC MIDI In" and n["id"] != "pc_midi"], [])
+        g.unload(devs[3])
+        self.assertEqual(sorted(g.midi_fifo.fifos), [2, 9])
+        g.disconnect(devs[9], 0)
+        self.assertEqual(sorted(g.midi_fifo.fifos), [2])
+        g.connect("pc_midi", 0, devs[9], 0)
+        for d in (2, 9):
+            g.unload(devs[d])
+        self.assertEqual(g.dsp_load(), before)
+
+    def test_notes_go_to_every_copy_and_never_into_a_removed_one(self):
+        g = self.graph()
+        a, b = g.load_device(EZ, dsp=2), g.load_device(EZ, dsp=5)
+        for n in (a, b):
+            g.connect("pc_midi", 0, n, 0)
+        wrote, real = [], g.b.set_value
+        g.b.set_value = lambda d, addr, v: (wrote.append((d, addr, v)), real(d, addr, v))
+        g.midi_fifo.send([0x903C64])
+        self.assertEqual(sorted({d for d, _, v in wrote if v == 0x903C64}), [2, 5])
+        removed = g.midi_fifo.fifos[5]
+        g.unload(b)
+        del wrote[:]
+        removed.send([0x803C00])            # the MIDI thread may still hold it
+        g.midi_fifo.send([0x803C00])
+        self.assertEqual({d for d, _, _ in wrote}, {2})
+
+    def test_a_switch_keeps_the_synth_on_its_dsp(self):
+        g = self.graph()
+        dev = g.load_device(EZ, dsp=4)
+        g.connect("pc_midi", 0, dev, 0)
+        for v in (0, 1, 0):
+            g.set_param(dev, "PW Man/LFO", v)
+            self.assertEqual({g.nodes[x].dsp for x in g.nodes[dev].dev["inner"].values()}, {4})
+        g._rebuild(g.nodes[dev])
+        self.assertEqual({g.nodes[x].dsp for x in g.nodes[dev].dev["inner"].values()}, {4})
+        self.assertEqual(sorted(g.midi_fifo.fifos), [2, 4])
+
+    def test_without_a_wish_the_next_free_dsp_is_taken(self):
+        g = self.graph()
+        where = [g.nodes[g.load_device(MINI)].dsp for _ in range(5)]
+        self.assertEqual(where[:2], [2, 2])
+        self.assertTrue(2 not in where[2:] and 0 not in where and 1 not in where, where)
+
+    def test_a_dsp_without_memory_is_skipped(self):
+        g = self.graph()
+        room = g.dsp_load()[2]["dm_free"] - 500
+        block = g.rack.dsp[2].dm.alloc(room)
+        before = g.dsp_load()
+        dev = g.load_device(EZ)
+        self.assertEqual(g.nodes[dev].dev["dsps"], [3])
+        with self.assertRaises(Exception):
+            g.load_device(EZ, dsp=2)            # a wish is not changed
+        g.unload(dev)
+        self.assertEqual(g.dsp_load(), before)
+        g.rack.dsp[2].dm.free(block)
 
     def test_licence_is_asked_for_everything_in_the_file(self):
         import pulsar_license as plic

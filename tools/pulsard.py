@@ -224,6 +224,8 @@ class Graph:
         self._devices = None
         self.devices_dir = None
         self.midi_dsp = None
+        self.midi_fifo = None      # pulsar_midi.MidiFanOut
+        self._midi_readers = {}    # (module, input) -> DSP of the local copy of PC MIDI In that it reads
         self.lic = None            # pulsar_license.License (user's own key file), None = no licence
         self.unlock = None         # PlutoDsp.load unlock hook (uC computes the magic word, docs/presets_license.md)
         self.add_node("pc_play", "PC Playback", dsp=None, fixed=True, nid="pc_play")
@@ -321,7 +323,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
+        return {"midi_any_dsp": self.midi_fifo is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -454,7 +456,7 @@ class Graph:
 
     def _link(self, ep, dnid, i):
         """Wire source endpoint ep (or silence when None) to input i of module dnid."""
-        dn = self.nodes[dnid]
+        dn, copy = self.nodes[dnid], None
         if dn.kind == "pc_delay":
             self._link_pc_delay(ep, dnid, i)
             return
@@ -467,9 +469,17 @@ class Graph:
                 raise GraphError("pc_play has outputs 0 and 1")
             ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.PLAY_SLOTS[ep[1]])  # broadcast
         else:
-            ops = self.rack.connect(self.nodes[ep[0]].mod, ep[1], dn.mod, i)
+            src = self.nodes[ep[0]].mod
+            if ep[0] == "pc_midi" and dn.mod.dsp != src.dsp and self.midi_fifo is not None:
+                src = self._midi_copy(dn.mod.dsp)
+                copy = dn.mod.dsp
+            ops = self.rack.connect(src, ep[1], dn.mod, i)
         self.execute(ops)
         self.values.pop((dnid, i), None)
+        self._midi_readers.pop((dnid, i), None)
+        if copy is not None:
+            self._midi_readers[dnid, i] = copy
+        self._drop_midi_copies()
 
     def _refresh_from(self, dev):
         """Re-link everything fed by the outputs of device `dev` (after its inputs or switches changed)."""
@@ -540,6 +550,8 @@ class Graph:
         if n.fixed:
             raise GraphError("%s is part of the base configuration (levels are in the ALSA mixer)" % nid)
         self.execute(self.rack.set_in_pad(n.mod, inp, int(value) & 0xFFFFFFFF))
+        if self._midi_readers.pop((nid, inp), None) is not None:
+            self._drop_midi_copies()
         self.wires.pop((nid, inp), None)
         self.values[(nid, inp)] = int(value) & 0xFFFFFFFF
 
@@ -566,6 +578,9 @@ class Graph:
         for k in [k for k in self.values if k[0] == nid]:
             self.values.pop(k)
         del self.nodes[nid]
+        for k in [k for k in self._midi_readers if k[0] == nid]:
+            self._midi_readers.pop(k)
+        self._drop_midi_copies()
 
     # ---- SCOPE devices (.dev): several DSP modules + internal wires + parameters with units (scope_device.py)
     def _device_path(self, file):
@@ -575,13 +590,36 @@ class Graph:
         return path
 
     # ---- MIDI from the PC (ALSA sequencer client "Pulsar2 MIDI" -> SNC2MIDI FIFO, docs/midi_synths.md)
-    def start_midi(self, dsp=2):
+    def _midi_copy(self, dsp):
+        """The MIDI source module on `dsp`, loaded when a module there is first wired to PC MIDI In."""
+        import pulsar_midi as pmid
+        if dsp not in self.midi_fifo.fifos:
+            mod, ops, info = pmid.midi_source_ops(self.rack, dsp, self.dsp_dir)
+            self.execute(ops)
+            f = pmid.ScopeMidiFifo(self.b, info, lock=self.lock)
+            f.mod = mod
+            self.midi_fifo.fifos[dsp] = f
+        return self.midi_fifo.fifos[dsp].mod
+
+    def _drop_midi_copies(self):
+        if self.midi_fifo is None or len(self.midi_fifo.fifos) < 2:
+            return
+        for d in set(self.midi_fifo.fifos) - {self.midi_dsp} - set(self._midi_readers.values()):
+            f = self.midi_fifo.fifos.pop(d)
+            f.closed = True                      # commands hold the lock, the MIDI thread writes under it
+            self.execute(self._unload_mod(f.mod))
+
+    def start_midi(self, dsp=2, client=True):
         name = card_names(self.b.type)[2]
         import pulsar_midi as pmid
         mod, ops, info = pmid.midi_source_ops(self.rack, dsp, self.dsp_dir)
         self.execute(ops)
         nid = self.add_node("module", "PC MIDI In", mod, fixed=True, nid="pc_midi")
-        self.midi_fifo = pmid.ScopeMidiFifo(self.b, info, lock=self.lock)
+        self.midi_fifo = pmid.MidiFanOut()
+        fifo = self.midi_fifo.fifos[dsp] = pmid.ScopeMidiFifo(self.b, info, lock=self.lock)
+        fifo.mod = mod
+        if not client:
+            return nid
         try:
             self.midi_bridge = pmid.MidiBridge(self.midi_fifo, name)
         except Exception as e:                     # no ALSA sequencer (e.g. dry run in a container)
@@ -702,7 +740,7 @@ class Graph:
         """Build a SCOPE device as one node.  `structure` = plan inputs of dynamic devices (docs/device_format.md
         §10): {"@connected": [port names]} for the mixers whose channels exist only while their pads are
         connected; knob overrides are set through the structure parameters instead.
-        `voices`: devices with a note input only; they always run on the DSP of the PC MIDI input."""
+        `voices`: devices with a note input only; they always run on one DSP."""
         import scope_device as sd
         if file in self.BUILTINS:
             return self._load_builtin(file, dsp, title, params)
@@ -729,12 +767,20 @@ class Graph:
                     "params_list": self._params_list(p), "params": {}, "user_params": set(),
                     "host_funcs": self._host_funcs(p), "dsps": [], "voices": p.get("voices")}
         self.nodes[dev_id] = node
-        try:
-            self._build(node, dsp)
-        except Exception:
-            self._teardown(node)
-            del self.nodes[dev_id]
-            raise
+        wish = [dsp]
+        if dsp is None and p.get("needs_midi"):              # one whole DSP is wanted: the next one if memory is short
+            budget = CORE_CLOCK / self.rate * (1 - CYCLE_RESERVE)
+            wish = [d for d in sorted(self.dsp_order, key=lambda x: x != self.midi_dsp)
+                    if self._dsp_cycles(d) + p["dsp_cycles"] <= budget] or [None]
+        for k, d in enumerate(wish):
+            try:
+                self._build(node, d)
+                break
+            except Exception:
+                self._teardown(node)
+                if k + 1 == len(wish):
+                    del self.nodes[dev_id]
+                    raise
         for q in node.dev["params_list"]:
             node.dev["params"][q["name"]] = q.get("default")
         for name, v in (params or {}).items():
@@ -746,7 +792,8 @@ class Graph:
         """Load and wire all modules of the device's current plan (n.dev["inner"] must be empty)."""
         import scope_device as sd
         p, inner = n.dev["plan"], n.dev["inner"]
-        place = self._place(p, [m for m in p["modules"] if m.get("kind") != "pc_delay"], dsp, p["name"])
+        place = self._place(p, [m for m in p["modules"] if m.get("kind") != "pc_delay"], dsp, p["name"],
+                            prefer=n.dev["dsps"] if p.get("needs_midi") else None)      # rebuilt: stays where it was
         for key in p["order"]:
             m = next(x for x in p["modules"] if x["key"] == key)
             if m.get("kind") == "pc_delay":
@@ -867,13 +914,16 @@ class Graph:
         order = self.dsp_order
         need = sum(m["cycles"] or 0 for m in free)
         if p.get("needs_midi"):
-            # notes and gates are async; such wires between DSPs are not safe, so a synth is never split
-            d = self.midi_dsp if self.midi_dsp is not None else 2
-            if (dsp is not None and int(dsp) != d) or any(x != d for x in out.values()):
-                raise GraphError("%s has a MIDI input and must run on DSP%d, where the PC MIDI input is" % (name, d))
-            if load[d] + need > budget:
-                raise GraphError("%s must run on one DSP: it needs %d cycles, DSP%d has %d free"
-                                 % (name, need, d, max(0, budget - load[d])))
+            # notes and gates are async; such wires between DSPs are not safe, so a synth is never split. It can run on
+            # any DSP: PC MIDI In gets a copy there
+            if dsp is None and prefer:
+                dsp = prefer[0]                      # new modules of a synth that is running
+            ds = [int(dsp)] if dsp is not None else sorted(order, key=lambda x: x != self.midi_dsp)
+            ds = [d for d in ds if all(x == d for x in out.values())]
+            d = next((d for d in ds if load[d] + need <= budget), None)
+            if d is None:
+                raise GraphError("%s must run on one DSP: it needs %d cycles, at most %d are free on DSP%s"
+                                 % (name, need, max([0] + [budget - load[d] for d in ds]), "/".join(map(str, ds))))
             return dict(out, **{m["key"]: d for m in free})
         if dsp is not None:
             for m in free:

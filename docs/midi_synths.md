@@ -193,6 +193,7 @@ device MIDI port -> [protection atom] -> (MIDI Channel Filter) -> MIDI Voice Con
    per-voice atoms (n instances): oscillators, filters, ADSRs, VCAs, key-follow tables ...
    ADSR "envelope sync output" -> MVC "Envelop Generator Sync Input" array (voice free / stealing)
    per-voice audio -> Mixer 16 (single atom, array input) -> mono FX (chorus, delay) -> device outputs
+PC MIDI In is loaded once per DSP that has a reader; the PC writes the notes into each copy (no async wire crosses DSPs)
 M_C_IO7 (controller filter) turns CCs into values for knobs (host binding, ignored for now)
 (it needs setup messages from a host script; pulsard leaves it out of synths, scope_device.without_controller_filter)
 ```

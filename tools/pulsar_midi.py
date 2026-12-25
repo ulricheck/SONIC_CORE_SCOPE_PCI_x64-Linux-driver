@@ -165,6 +165,7 @@ class ScopeMidiFifo:
         self.t = time.monotonic()
         self.drain = drain
         self.sent = self.dropped = 0
+        self.closed = False             # set under the lock before the module goes: its memory gets other uses
 
     def _estimate(self):
         now = time.monotonic()
@@ -185,6 +186,8 @@ class ScopeMidiFifo:
         do not fit are dropped and counted (a stuck DSP must not block the sequencer thread forever)."""
         d, fifo, wpos = self.info["dsp"], self.info["fifo"], self.info["wpos"]
         for wd in words:
+            if self.closed:
+                return
             self._estimate()
             deadline = time.monotonic() + timeout
             while self.fill >= FIFO_LEN - 2:
@@ -204,6 +207,8 @@ class ScopeMidiFifo:
             nxt = (self.wr + 1) & (FIFO_LEN - 1)
 
             def put(i=self.wr, n=nxt, v=wd & 0x7FFFFFFF):
+                if self.closed:
+                    return
                 self.w.set_value(d, fifo + i, v)         # the word first ...
                 self.w.set_value(d, wpos, n)             # ... then publish the new write position
             self._locked(put)
@@ -220,6 +225,18 @@ class ScopeMidiFifo:
     def reset(self):
         """After (re)loading SNC2MIDI: its read index is 0 again."""
         self.wr, self.fill = 0, 0.0
+
+
+class MidiFanOut:
+    """The same notes for a MIDI source module on each of several DSPs, {dsp: ScopeMidiFifo}. MIDI wires are async and
+    must not cross DSPs, but the PC can write into every DSP."""
+
+    def __init__(self):
+        self.fifos = {}
+
+    def send(self, words, timeout=0.05):
+        for f in list(self.fifos.values()):
+            f.send(words, timeout)
 
 
 class PrintWriter:
