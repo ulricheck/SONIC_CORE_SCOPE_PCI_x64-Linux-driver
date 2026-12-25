@@ -194,6 +194,7 @@ device MIDI port -> [protection atom] -> (MIDI Channel Filter) -> MIDI Voice Con
    ADSR "envelope sync output" -> MVC "Envelop Generator Sync Input" array (voice free / stealing)
    per-voice audio -> Mixer 16 (single atom, array input) -> mono FX (chorus, delay) -> device outputs
 M_C_IO7 (controller filter) turns CCs into values for knobs (host binding, ignored for now)
+(it needs setup messages from a host script; pulsard leaves it out of synths, scope_device.without_controller_filter)
 ```
 
 ### 3.2 MIDI Voice Control is DSP code [C]

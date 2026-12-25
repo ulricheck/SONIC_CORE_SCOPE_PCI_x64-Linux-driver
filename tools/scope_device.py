@@ -2060,6 +2060,34 @@ def _input_default_symbols(cls):
     return res
 
 
+def without_controller_filter(p):
+    """Plan of a synth without M_C_IO7 (controller number -> value).  That module only passes a controller on after
+    a SCOPE host script has set it up through its third input, which nothing on Linux does: its outputs stay 0 while
+    it takes about 1100 words of data memory.  Its readers get the constant 0; the device keeps all its ports, the
+    MIDI output has no source.  Remove this step once the setup messages are sent."""
+    gone = {m["key"] for m in p["modules"] if (m.get("dsp_file") or "").upper() == "M_C_IO7.DSP"}
+    if not gone:
+        return p
+    keep = lambda targets: [t for t in targets or [] if (t.get("key") if isinstance(t, dict) else t[0]) not in gone]
+    res = dict(p, modules=[m for m in p["modules"] if m["key"] not in gone],
+               order=[k for k in p["order"] if k not in gone],
+               wires=[w for w in p["wires"] if not gone & {w["src_key"], w["dst_key"]}],
+               consts=[c for c in p["consts"] if c["key"] not in gone] +
+                      [{"key": w["dst_key"], "in": w["in"], "pad": "", "value": 0, "unit": 0, "encoding": "fix31"}
+                       for w in p["wires"] if w["src_key"] in gone and w["dst_key"] not in gone],
+               params=[dict(q, targets=keep(q["targets"])) if q.get("targets") else q for q in p["params"]],
+               tables=[t for t in p.get("tables") or [] if t["key"] not in gone],
+               ports=[])
+    for q in p["ports"]:
+        left = keep(q.get("targets"))
+        q = dict(q, targets=left, target=left[0] if left else None)
+        if q["dir"] == "out" and not left:
+            q["no_source"] = True
+        res["ports"].append(q)
+    res["dsp_cycles"] = p["dsp_cycles"] - sum(m["cycles"] or 0 for m in p["modules"] if m["key"] in gone)
+    return res
+
+
 def voice_plan(dev_path, voices=4, dsp_dir=DEFAULT_DSP_DIR, scope_exact=False, base=None):
     """Plan of a polyphonic device with the voices expanded for pulsard / pulsar_modules.
 

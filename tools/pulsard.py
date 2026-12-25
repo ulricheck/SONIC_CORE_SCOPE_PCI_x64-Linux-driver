@@ -425,6 +425,8 @@ class Graph:
         if out >= len(names):
             raise GraphError("%s has no output %d" % (src, out))
         port = next(q for q in n.dev["plan"]["ports"] if q["dir"] == "out" and q["name"] == names[out])
+        if port.get("no_source"):
+            raise GraphError("the MIDI output of %s is not available" % src)
         if port.get("target"):
             key, k = port["target"]
             return (n.dev["inner"][key], k)
@@ -681,7 +683,7 @@ class Graph:
         missing = self.unlicensed(p)
         if missing:
             raise GraphError("%s needs a SCOPE licence you do not have: %s" % (os.path.basename(path), ", ".join(missing)))
-        return p
+        return sd.without_controller_filter(p) if p.get("needs_midi") else p      # after the licence check
 
     def unlicensed(self, p):
         """Names of the plan's licensed modules (magicProt + seg_id) not covered by the user's key file."""
@@ -791,6 +793,8 @@ class Graph:
         self._teardown(n)
         p = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"))
         n.dev.update(plan=p, params_list=self._params_list(p), host_funcs=self._host_funcs(p))
+        for q in n.dev["params_list"]:                       # controls that appear with a switch
+            n.dev["params"].setdefault(q["name"], q.get("default"))
         self._build(n)
         n.dev["applied"] = dict(n.dev["switch_values"])
         for name in sorted(n.dev.get("user_params") or ()):
@@ -1167,6 +1171,8 @@ class Graph:
         old_t = {q["name"]: q.get("targets") or [] for q in old["ports"] if q["dir"] == "in"}
         n.dev["plan"] = new
         n.dev["params_list"] = self._params_list(new)
+        for q in n.dev["params_list"]:                       # controls that appear with a switch
+            n.dev["params"].setdefault(q["name"], q.get("default"))
         n.dev["host_funcs"] = self._host_funcs(new)
         n.dev["dsps"] = sorted({self.nodes[x].dsp for x in inner.values() if self.nodes[x].dsp is not None})
         for k, name in enumerate(n.dev["in_names"]):

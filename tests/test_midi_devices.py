@@ -53,7 +53,7 @@ class MidiDevices(unittest.TestCase):
                 self.assertEqual({g.nodes[n].dsp for n in g.nodes[dev].dev["inner"].values()}, {2})
                 self.assertEqual(g.nodes[dev].dev["dsps"], [2])
 
-    def test_midi_reaches_note_and_controller_input_without_leaving_the_dsp(self):
+    def test_midi_reaches_the_note_input_without_leaving_the_dsp(self):
         g = self.graph()
         dev = g.load_device(EZ)
         sent, run = [], g.execute
@@ -62,7 +62,7 @@ class MidiDevices(unittest.TestCase):
         src = g.nodes["pc_midi"].mod
         out = src.seg_mod + src.cls.off_async_out(0)
         pads = {g.nodes[n].mod.seg_mod + g.nodes[n].mod.cls.off_input(i) for n, i in g._dst_eps(dev, 0)}
-        self.assertEqual(len(pads), 2)
+        self.assertEqual(len(pads), 1)
         self.assertEqual({(op[1], op[2]) for op in sent if op[0] == "set" and op[3] == out}, {(2, a) for a in pads})
         self.assertEqual({op[1] for op in sent}, {2})
 
@@ -145,6 +145,52 @@ class MidiDevices(unittest.TestCase):
         g.unload(first)
         self.assertEqual(g.dsp_load(), before)
 
+    def test_controller_filter_is_left_out_and_reads_as_zero(self):
+        """M_C_IO7 needs setup messages from a SCOPE host script. Without them its outputs stay 0 and it only takes memory."""
+        import scope_device as sd
+        for file in (EZ, MINI, MKII):
+            g = self.graph()
+            full = sd.voice_plan(os.path.join(DEVICES, file), 1, tb.DSP_DIR)
+            gone = {m["key"] for m in full["modules"] if m["dsp_file"] == "M_C_IO7.dsp"}
+            self.assertEqual(len(gone), 1, file)
+            dev = g.load_device(file)
+            p, inner = g.nodes[dev].dev["plan"], g.nodes[dev].dev["inner"]
+            self.assertEqual(set(inner), {m["key"] for m in full["modules"]} - gone)
+            self.assertEqual([q["name"] for q in p["ports"]], [q["name"] for q in full["ports"]])
+            for w in full["wires"]:
+                if w["src_key"] in gone:
+                    self.assertEqual(g.values[inner[w["dst_key"]], w["in"]], 0)
+            out = g.nodes[dev].dev["out_names"].index("MIDI")
+            with self.assertRaisesRegex(pulsard.GraphError, "MIDI output"):
+                g.connect(dev, out, "n2", 0)
+
+    def test_two_synths_side_by_side(self):
+        for files in ((EZ, MINI), (MINI, EZ)):
+            g = self.graph()
+            before = g.dsp_load()
+            devs = [g.load_device(f) for f in files]
+            for d in devs:
+                g.connect("pc_midi", 0, d, 0)
+                for q in list(g.nodes[d].dev["params_list"]):
+                    g.set_param(d, q["name"], q["max"])
+            self.assertEqual(g.dsp_load()[2]["cycles"] - before[2]["cycles"], 265 + 480)
+            g.unload(devs[0])
+            self.assertEqual(g.wires[(devs[1], 0)], ("pc_midi", 0))
+            g.unload(devs[1])
+            self.assertEqual(g.dsp_load(), before)
+
+    def test_licence_is_asked_for_everything_in_the_file(self):
+        import pulsar_license as plic
+        import pulsar_modules as pm
+        self.assertFalse(plic.needs_unlock(pm.ModuleClass(os.path.join(tb.DSP_DIR, "M_C_IO7.dsp"))))
+        g, asked = self.graph(), []
+        check = g.unlicensed
+        g.unlicensed = lambda p: (asked.append({m["dsp_file"] for m in p["modules"]}), check(p))[1]
+        g.load_device(EZ)
+        self.assertTrue(asked)
+        for files in asked:
+            self.assertIn("M_C_IO7.dsp", files)
+
     def test_licence_is_still_needed(self):
         g = self.graph(licence=False)
         with self.assertRaisesRegex(pulsard.GraphError, "licence"):
@@ -161,6 +207,17 @@ class MidiDevices(unittest.TestCase):
                         g.set_param(dev, q["name"], v)
             self.assertEqual(g.nodes[dev].dev["dsps"], [2], file)
             self.assertEqual({m.voices for m in self.inner(g, dev, "Mixer 16")}, {voices})
+
+    def test_control_that_appears_with_a_switch_reports_its_default(self):
+        g = self.graph()
+        a = g.load_device(EZ)
+        self.assertNotIn("PW Width Pot", g.nodes[a].dev["params"])
+        g.set_param(a, "PW Man/LFO", 0)
+        self.assertEqual(g.nodes[a].dev["params"]["PW Width Pot"], 2147483647.0)
+        g.set_param(a, "PW Width Pot", 5)
+        for v in (1, 0):
+            g.set_param(a, "PW Man/LFO", v)
+        self.assertEqual(g.nodes[a].dev["params"]["PW Width Pot"], 5)
 
     def test_project_keeps_the_voices(self):
         g = self.graph()
