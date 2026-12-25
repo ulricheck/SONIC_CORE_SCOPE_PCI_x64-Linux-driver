@@ -867,6 +867,11 @@ def setup_pcm(b, dsp_dir, rate, volume_db=-30.0, block=1024, monitor_db=None, ra
          ANI -> LINVOL (monitor_db + 6) --/
     """
     import pulsar_modules as pm
+    # An idle slot repeats its 128 word window. It holds random data after power-on (nearly full scale) and
+    # snd-pulsar only clears it when the first stream is prepared.
+    for slot in PLAY_SLOTS:
+        for k in range(0x80):
+            b.bar.wr(SRAM + 0x80 * slot + k, 0)
     rack = rack or pm.Rack(dsp_dir, b.type)
     mod = lambda name, dsp=1: rack.load(os.path.join(dsp_dir, name), dsp)
     ainit, ops = mod("P2_AINIT.dsp", 0)

@@ -259,6 +259,22 @@ class Boot(unittest.TestCase):
             with self.assertRaisesRegex(pl.LoaderError, "I/O plate"):
                 boot(None, bar=card, **ask)
 
+    def test_playback_memory_is_cleared_before_it_can_be_heard(self):
+        for name in ("pulsar2", "scope"):
+            bar = pl.SimBar(io.StringIO(), boards.TYPES[name])
+            windows = [pl.SRAM + 0x80 * s + k for s in pl.PLAY_SLOTS for k in range(0x80)]
+            for w in windows:
+                bar.w[w] = 0x5EADBEEF                      # power-on content
+            dirty = []
+            orig = pm.execute
+            pm.execute = lambda b, ops: (dirty.append(any(bar.w[w] for w in windows)), orig(b, ops))[1]
+            try:
+                boot(name, bar=bar, pcm=True)
+            finally:
+                pm.execute = orig
+            self.assertTrue(dirty)
+            self.assertFalse(any(dirty))
+
     def test_unknown_id_is_refused(self):
         card = FakeCard(3)
         with self.assertRaisesRegex(pl.LoaderError, "board id 3"):
