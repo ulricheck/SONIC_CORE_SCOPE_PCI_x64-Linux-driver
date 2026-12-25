@@ -315,6 +315,9 @@ class ClockMixin:
         # pluto vt+0x6c FUN_10c3c290 per DSP
         fs = FSCALE.get(rate, int(round(rate * 2 ** 32 / 192000.0)) & 0xFFFFFFFF)
         ratio = max(10, min(30, rate // 3125))
+        if self.type.async_fifo is not None:
+            for d in range(self.type.num_dsp):
+                self.set_value(d, self.syms[d]["fifoFulSize"], self.type.async_fifo)
         for d in range(self.type.num_dsp):
             self.set_value(d, self.syms[d]["FScale"], fs)
             self.set_value(d, self.syms[d]["asRatio"], ratio)
@@ -332,12 +335,12 @@ class ClockMixin:
 # --------------------------------------------------------------------------- board
 
 class Board(ClockMixin):
-    def __init__(self, bar, verbose=False, dry_run=False):
+    def __init__(self, bar, verbose=False, dry_run=False, untested=False):
         raw = bar.rd(0)
         self.type = boards.from_raw_id(raw)
         if self.type is None:
             raise LoaderError("board id %d is not supported" % ((raw >> 8) & 0x1F))
-        if not (dry_run or self.type.hardware):
+        if not (dry_run or untested or self.type.hardware):
             raise LoaderError("%s cards work in simulation only: their boot sequence is untested" % self.type.title)
         self.bar = bar
         self.verbose = verbose
@@ -952,6 +955,34 @@ def cmd_counter(args):
               % (info1[3] - info0[3], dt, (info1[3] - info0[3]) / dt, info1[4]))
 
 
+def cmd_probe(args, bar=None):
+    """First contact with a card: start the DSPs, read their numbers and the I/O plate id, stop there.
+    No plate config, no interrupts, no bus master. Resets the card and works on untested types too."""
+    if not args.resource:
+        raise LoaderError("probe resets the card: name it with --resource")
+    b = Board(bar or open_bar(args), verbose=args.verbose, dry_run=args.dry_run, untested=True)
+    n = b.type.num_dsp
+    print("%s: starting %d DSPs" % (b.type.title, n))
+    b.open_init()
+    b.reset()
+    b.syms = {d: b.load_kernel(d, b.type.os_image(args.dsp_dir, d)) for d in range(n)}
+    b.run()
+    good = 0
+    for d in range(n):
+        try:
+            v = b.get_value(d, b.syms[d]["dspID"]) & 0xFF
+            good += v == d
+            print("  DSP%d: %s" % (d, "ok" if v == d else "answers as DSP%d" % v))
+        except LoaderError as e:
+            print("  DSP%d: %s" % (d, e))
+    print("%d of %d DSPs answer correctly" % (good, n))
+    if good < n:
+        return 1
+    plate = b.get_value(0, b.syms[0]["backplateID"]) & 0x3F
+    print("I/O plate 0x%02x: %s" % (plate, boards.PLATES.get(plate, "not supported yet")))
+    return 0
+
+
 def boot_card(args, bar=None):
     """Reset, load the OS image of every DSP, run, check every DSP, then clock/rate (and the --pcm/--tone graph).
     Returns (board, ok, graph) where graph is setup_pcm()'s handle dict or None."""
@@ -1007,7 +1038,7 @@ def cmd_boot(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("info", "diag", "dump", "peek", "clock", "plate", "counter", "boot"))
+    ap.add_argument("command", choices=("info", "diag", "dump", "peek", "clock", "plate", "counter", "probe", "boot"))
     ap.add_argument("--resource", help="mmap this file instead of the hwdep device "
                                        "(e.g. /sys/bus/pci/devices/0000:06:01.0/resource0)")
     ap.add_argument("--dsp-dir", default=DEFAULT_DSP_DIR)
@@ -1035,7 +1066,7 @@ def main():
     if args.dry_run and not args.log:
         args.log = "bar_writes.log"
     try:
-        return {"info": cmd_info, "diag": cmd_diag, "dump": cmd_dump, "peek": cmd_peek, "clock": cmd_clock, "plate": cmd_plate, "counter": cmd_counter, "boot": cmd_boot}[args.command](args) or 0
+        return {"info": cmd_info, "diag": cmd_diag, "dump": cmd_dump, "peek": cmd_peek, "clock": cmd_clock, "plate": cmd_plate, "counter": cmd_counter, "probe": cmd_probe, "boot": cmd_boot}[args.command](args) or 0
     except LoaderError as e:
         print("error: %s" % e, file=sys.stderr)
         return 1

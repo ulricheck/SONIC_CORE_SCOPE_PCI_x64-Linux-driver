@@ -73,11 +73,69 @@ class Types(unittest.TestCase):
                 self.assertEqual(os_word(p, "numDSP"), t.num_dsp, p)
                 self.assertIn(os_word(p, "dspID"), (d, 15), p)      # 15 = generic image, the loader sets the id
 
+    def test_scope_uses_the_images_sim2k_picks(self):
+        self.assertEqual([os.path.basename(boards.SCOPE.os_image("", d)) for d in range(14)],
+                         ["scopeos0.21k", "scopeos.21k", "scopeos2.21k"] + ["scopeos.21k"] * 11)
+
     def test_helper_dsps_have_the_code_they_need(self):
         for t in (boards.PULSAR2, boards.SCOPE):
             names = lambda d: {s.name for s in sc_decode.load(t.os_image(DSP_DIR, d))[0].symbols if s.scnum > 0}
             self.assertLessEqual({"ucInit", "ucCmdOut", "ucMagicDest"}, names(t.uc_dsp))
             self.assertLessEqual({"setSyncPlate", "syncPlateFound"}, names(t.sync_dsp))
+
+
+class ProbedCard(pl.SimBar):
+    """Answers GetValue like running DSPs: first the DSP number, then (DSP0 only) the plate id."""
+
+    def __init__(self, board, plate=3, dead=None):
+        self.trace = io.StringIO()
+        super().__init__(self.trace, board)
+        self.plate, self.dead, self.asked = plate, dead, [0] * 16
+
+    def rd(self, idx):
+        d, odd = divmod(idx - pl.SRAM - pl.ACK_BASE, 2)
+        if 0 <= d < self.num_dsp and odd:
+            self.asked[d] += 1
+            return d if self.asked[d] == 1 else self.plate
+        return 0 if d == self.dead and not odd else super().rd(idx)
+
+    def writes(self, reg):
+        return [int(l.split()[2], 16) for l in self.trace.getvalue().splitlines() if l.startswith("W %06x " % (4 * reg))]
+
+
+class Probe(unittest.TestCase):
+    def probe(self, card, resource="/dev/snd/given"):
+        out = io.StringIO()
+        a = argparse.Namespace(resource=resource, dry_run=False, log=None, dsp_dir=DSP_DIR, verbose=False)
+        with contextlib.redirect_stdout(out):
+            rc = pl.cmd_probe(a, card)
+        return rc, out.getvalue()
+
+    def test_reports_dsps_and_plate(self):
+        rc, text = self.probe(ProbedCard(boards.SCOPE))
+        self.assertEqual(rc, 0, text)
+        self.assertIn("14 of 14 DSPs", text)
+        self.assertIn("PPlatePlus", text)
+
+    def test_leaves_plate_interrupts_and_host_memory_alone(self):
+        card = ProbedCard(boards.SCOPE)
+        self.probe(card)
+        self.assertFalse([v for v in card.writes(5) if v & 0xD00], "plate config line toggled")
+        self.assertFalse([v for v in card.writes(1) if v], "block interrupt enabled")
+        self.assertFalse([v for v in card.writes(0) if v & 0x80], "bus master enabled")
+
+    def test_silent_dsp_fails_without_asking_for_the_plate(self):
+        card = ProbedCard(boards.SCOPE, dead=9)
+        rc, text = self.probe(card)
+        self.assertEqual(rc, 1)
+        self.assertIn("13 of 14 DSPs", text)
+        self.assertEqual(card.asked[0], 1)
+
+    def test_needs_an_explicit_device(self):
+        card = ProbedCard(boards.SCOPE)
+        with self.assertRaisesRegex(pl.LoaderError, "--resource"):
+            self.probe(card, None)
+        self.assertEqual(card.trace.getvalue(), "")
 
 
 class Find(unittest.TestCase):
@@ -101,6 +159,19 @@ class Boot(unittest.TestCase):
         b, ok, _ = boot("scope")
         self.assertTrue(ok)
         self.assertEqual((b.type, len(b.syms), b.state), (boards.SCOPE, 14, [2] * 14))
+
+    def test_scope_sets_the_async_fifo_limit(self):
+        seen = []
+        orig = pl.Board.set_value
+        pl.Board.set_value = lambda b, dsp, addr, val: (seen.append((dsp, addr, val)), orig(b, dsp, addr, val))[1]
+        try:
+            for name, want in (("scope", 14), ("pulsar2", 0)):
+                seen.clear()
+                b, _, _ = boot(name)
+                hits = {(d, v) for d, a, v in seen if a == b.syms[d]["fifoFulSize"]}
+                self.assertEqual(hits, {(d, 0x39) for d in range(want)})
+        finally:
+            pl.Board.set_value = orig
 
     def test_pulsar2_stays_the_default(self):
         b, ok, _ = boot(None)
