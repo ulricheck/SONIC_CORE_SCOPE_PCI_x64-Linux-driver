@@ -318,6 +318,7 @@ class Module:
         self.cls = cls
         self.name = name or cls.short
         self.dsp = None
+        self.placed_syms = []                # its entries in PlutoDsp.placed_syms
         self.base = {}                       # segment -> DSP address (module +0x84..+0xb8)
         self.init_block = self.inda_block = -1
         self.sync_slots = [-1] * cls.numSyncOut   # module +0x1c: allocated sync-output slot per output
@@ -361,6 +362,7 @@ class _LibEntry:
         self.flags = 1                       # 2 = linked+uploaded, 4 = init done
         self.addr = {k: -1 for k in lib.size}
         self.use = 0
+        self.placed_syms = []                # its entries in PlutoDsp.placed_syms
 
 
 # ============================================================================ per-DSP linker / chain state
@@ -386,14 +388,21 @@ class PlutoDsp:
         self._libraries = None
         self.placed_syms = []                 # (space, addr, name) of relocated module/library symbols
 
-    def _note_syms(self, obj, bases, prefix):
+    def _note_syms(self, obj, bases, prefix, owner):
+        owner.placed_syms = []
         for sy in obj.symbols:
             if sy.scnum <= 0 or sy.scnum > len(obj.sections):
                 continue
             sec = obj.sections[sy.scnum - 1]
             b = bases.get(sec.name[:8], -1)
             if b is not None and b >= 0 and sec.name[:8] not in HOST_ONLY + ("seg_init", "seg_inda") and not sy.name.startswith("."):
-                self.placed_syms.append((sec.space, b - sec.vaddr + sy.value, "%s.%s" % (prefix, sy.name)))
+                owner.placed_syms.append((sec.space, b - sec.vaddr + sy.value, "%s.%s" % (prefix, sy.name)))
+        self.placed_syms += owner.placed_syms
+
+    def _forget_syms(self, owner):
+        for sy in owner.placed_syms:
+            self.placed_syms.remove(sy)
+        owner.placed_syms = []
 
     # ---- helpers
     def sym(self, name):
@@ -563,7 +572,7 @@ class PlutoDsp:
                 if s is not None and e.addr[k] >= 0:
                     ops.append(self._upload_op(s, e.addr[k], self.relocate(lib.obj, s, e.addr, None, unresolved),
                                                "%s:%s" % (lib.name, k)))
-            self._note_syms(lib.obj, e.addr, lib.name.split(".")[0])
+            self._note_syms(lib.obj, e.addr, lib.name.split(".")[0], e)
             if e.addr["seg_init"] >= 0:
                 entry = e.addr["seg_init"]       # FUN_10c1cc30: CALL the seg_init base, I0 = 0
                 ops.append(("sysmsg", self.dspno, 7, entry, 0, "%s: run seg_init (sys_callfunction)" % lib.name))
@@ -586,7 +595,7 @@ class PlutoDsp:
                 continue
             ops.append(self._upload_op(s, a, self.relocate(cls.obj, s, mod.base, mod, unresolved),
                                        "%s:%s" % (mod.name, k)))
-        self._note_syms(cls.obj, mod.base, mod.name)
+        self._note_syms(cls.obj, mod.base, mod.name, mod)
         if unresolved and not allow_unresolved:
             raise LinkError("%s on DSP%d: unresolved %s" % (cls.name, self.dspno, ", ".join(sorted(unresolved))))
         mod.unresolved = unresolved
@@ -684,6 +693,8 @@ class PlutoDsp:
                              ("seg_exda", self.dm)):
                     h.free(e.addr[k])
                 self.libtab.remove(e)
+                self._forget_syms(e)
+        self._forget_syms(mod)
         mod.loaded = False
         return [o for o in ops if o is not None]
 
