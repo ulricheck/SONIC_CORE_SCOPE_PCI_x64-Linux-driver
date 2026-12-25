@@ -681,6 +681,18 @@ def cmd_info(args):
                                          for d in range(t.num_dsp if t else 16)))
 
 
+def count_rate(bar, seconds=1.0):
+    """Sample clock in Hz from BAR+0x10, a 15 bit counter: read often enough to see every wrap."""
+    t0, last, total = time.monotonic(), bar.rd(4), 0
+    t = t0
+    while t - t0 < seconds:
+        time.sleep(0.02)
+        now, t = bar.rd(4), time.monotonic()
+        total += (now - last) & 0x7FFF
+        last = now
+    return total / (t - t0)
+
+
 def cmd_diag(args):
     """Read-only health check, modelled on Sim2k's ack-timeout diagnosis (FUN_10c22650)."""
     bar = open_bar(args)
@@ -697,14 +709,10 @@ def cmd_diag(args):
     print("reg0       : 0x%08x  -> communication %s (low bits seen: %s)"
           % (r0, where, " ".join("%02x" % v for v in sorted(seen))))
     print("fifo rd    : 0x%03x" % (bar.rd(2) & 0x3FF))
-    c0 = bar.rd(4)
-    t0 = time.monotonic()
     snap0 = [bar.rd(SRAM + k) for k in range(0x1000)]
-    time.sleep(1.0)
-    c1 = bar.rd(4)
-    dt = time.monotonic() - t0
+    rate = count_rate(bar)
     snap1 = [bar.rd(SRAM + k) for k in range(0x1000)]
-    print("sample cnt : 0x%08x -> 0x%08x  (%.0f Hz)" % (c0, c1, ((c1 - c0) & 0xFFFFFFFF) / dt))
+    print("sample clk : %.0f Hz" % rate)
     nz = [k for k in range(0x1000) if snap1[k]]
     print("SRAM 0x80000..0x83fff: %d non-zero dwords" % len(nz))
     for k in nz[:48]:
@@ -997,7 +1005,8 @@ def boot_card(args, bar=None):
     """Reset, load the OS image of every DSP, run, check every DSP, then clock/rate (and the --pcm/--tone graph).
     Returns (board, ok, graph) where graph is setup_pcm()'s handle dict or None."""
     bar = bar or open_bar(args)
-    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run)
+    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run,
+              untested=bool(args.resource and getattr(args, "untested", False)))
     if (args.pcm or args.tone) and not b.type.hardware:
         raise LoaderError("no audio graph for %s: its I/O plate is not known yet" % b.type.title)
     print("[1/5] open/init registers")
@@ -1067,6 +1076,8 @@ def main():
     ap.add_argument("--pcm", action="store_true", help="after boot, build the PC playback graph and set the ALSA route")
     ap.add_argument("--tone", type=float, help="after boot, play a full-scale sine of this frequency on analog out 1/2")
     ap.add_argument("--irq", action="store_true", help="reg1 = 0x11 (block IRQ); needs the snd-pulsar ISR")
+    ap.add_argument("--untested", action="store_true",
+                    help="boot: allow a card type that was only simulated so far; needs --resource")
     ap.add_argument("--no-finish", action="store_true", help="stop after the dspID round-trip")
     ap.add_argument("--bus-master", action="store_true",
                     help="enable PCI bus-master (reg0 bit 0x80) like Windows; off by default "

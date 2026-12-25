@@ -7,6 +7,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -88,11 +89,13 @@ class ProbedCard(pl.SimBar):
     """Answers GetValue like running DSPs: first the DSP number, then (DSP0 only) the plate id."""
 
     def __init__(self, board, plate=3, dead=None):
-        self.trace = io.StringIO()
+        self.trace, self.status, self.board_id = io.StringIO(), 0, board.board_id
         super().__init__(self.trace, board)
         self.plate, self.dead, self.asked = plate, dead, [0] * 16
 
     def rd(self, idx):
+        if idx == 0:
+            return (self.board_id << 8) | self.status
         d, odd = divmod(idx - pl.SRAM - pl.ACK_BASE, 2)
         if 0 <= d < self.num_dsp and odd:
             self.asked[d] += 1
@@ -170,6 +173,19 @@ class Peek(unittest.TestCase):
         self.assertEqual(card.trace.getvalue(), "")
 
 
+class Counter(unittest.TestCase):
+    def test_rate_survives_the_wrap_at_15_bits(self):
+        class Clock:
+            def __init__(self, hz):
+                self.hz = hz
+
+            def rd(self, idx):
+                return int(time.monotonic() * self.hz) & 0x7FFF
+
+        for hz in (44100, 48000, 96000):
+            self.assertAlmostEqual(pl.count_rate(Clock(hz), 0.8), hz, delta=hz * 0.01)
+
+
 class Find(unittest.TestCase):
     def test_skips_cards_that_cannot_be_booted(self):
         with tempfile.TemporaryDirectory() as root:
@@ -215,6 +231,19 @@ class Boot(unittest.TestCase):
         with self.assertRaisesRegex(pl.LoaderError, "simulation"):
             boot(None, dry_run=False, bar=card)
         self.assertEqual(card.writes, [])
+
+    def test_untested_type_boots_when_asked_for_by_name(self):
+        ask = dict(dry_run=False, untested=True, bus_master=False, irq=False)
+        card = ProbedCard(boards.SCOPE, plate=2)
+        with self.assertRaisesRegex(pl.LoaderError, "simulation"):
+            boot(None, bar=card, **ask)
+        self.assertEqual(card.trace.getvalue(), "")
+        card.status = 0x20 | 1                          # clock stopped, ring at DSP 1
+        b, ok, _ = boot(None, bar=card, resource="/dev/snd/given", **ask)
+        self.assertTrue(ok)
+        self.assertEqual(b.plate_rate, 48000)
+        self.assertFalse([v for v in card.writes(1) if v], "block interrupt enabled")
+        self.assertFalse([v for v in card.writes(0) if v & 0x80], "bus master enabled")
 
     def test_no_audio_graph_for_an_unknown_plate(self):
         for kw in ({"pcm": True}, {"tone": 440.0}):
