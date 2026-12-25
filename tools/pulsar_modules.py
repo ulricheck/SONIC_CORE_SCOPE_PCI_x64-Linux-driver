@@ -760,9 +760,22 @@ class Rack:
             if src.dsp == dst.dsp and not slot:
                 addr = sd._map_syncout(src, src.seg_mod + c.off_sync_out(j))[0]
             else:
-                addr, o = sd.alloc_sync_output(src, j)
+                addr, o = self.share_sync_output(src, j)
                 ops += o
         return ops + dd.link_input(dst, in_pad, addr)
+
+    def share_sync_output(self, src, j):
+        """alloc_sync_output, and the readers on src's own DSP follow the output to its slot: until now they
+        read the module's local word, which is no longer written. Returns (slot, ops)."""
+        d = self.dsp[src.dsp]
+        old = src.seg_mod + src.cls.off_sync_out(j)
+        moved = src.sync_slots[j] < 0
+        slot, ops = d.alloc_sync_output(src, j)
+        if moved:
+            for m in d.modules:
+                for i in [i for i, a in m.inputs.items() if a == old]:
+                    ops += d.link_input(m, i, slot)
+        return slot, ops
 
     def disconnect(self, dst, in_pad):
         return self.dsp[dst.dsp].link_input(dst, in_pad, None)
