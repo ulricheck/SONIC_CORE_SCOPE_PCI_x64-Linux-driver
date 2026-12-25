@@ -24,6 +24,7 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
   set_gui gui                             store GUI data (layout) with the rack
   devices [refresh]                       SCOPE devices (.dev) that can be built (no MIDI / licensed modules)
   load_device file [dsp] [name] [params]  build a device: one node with the device's ports and parameters
+  clock source                            experiment, only with --clock-tests: sample clock from another source
   set_param id name value                 set a device parameter in display units (Hz, dB, %...)
 
 The rack is autosaved to /var/lib/snd-pulsar/current-project.json after every change and restored at start.
@@ -204,6 +205,7 @@ class Graph:
         self.dsp_order = tuple(range(2, board.type.num_dsp)) + (1, 0)      # DSP0/1 (analog I/O) last
         self.nodes, self.wires, self.values = {}, {}, {}     # wires: (dst, in) -> (src, out)
         self.lock = threading.Lock()
+        self.clock_tests = False
         self._next = 1
         self._catalog = None
         self._devices = None
@@ -1023,6 +1025,12 @@ class Graph:
             out.append(row)
         return out
 
+    def clock(self, source):
+        """Experiment: other clock source, see ClockMixin.clock_source. Sound stops for a moment."""
+        if not self.clock_tests:
+            raise GraphError("start the daemon with --clock-tests to change the clock source")
+        return self.b.clock_source(source, self.rate)
+
     def presets(self, dev_id):
         import scope_device as sd
         n = self.node(dev_id)
@@ -1388,6 +1396,8 @@ class Handler(socketserver.StreamRequestHandler):
                         res = {"meters": g.meters(req["id"])}
                     elif cmd == "peek":
                         res = {"words": g.peek(req)}
+                    elif cmd == "clock":
+                        res = g.clock(req["source"])
                     elif cmd == "presets":
                         res = {"presets": g.presets(req["id"])}
                     elif cmd == "load_preset":
@@ -1451,6 +1461,7 @@ def main():
                          "/var/lib/snd-pulsar/current-project[-<type>].json, none with --dry-run)")
     ap.add_argument("--untested", action="store_true", help="allow a card type without tested support; needs --resource")
     ap.add_argument("--board", choices=sorted(boards.TYPES), help="card type of --dry-run (default pulsar2)")
+    ap.add_argument("--clock-tests", action="store_true", help="allow the command clock (other clock sources, experiment)")
     ap.add_argument("--dry-run", action="store_true", help="simulated card (development)")
     ap.add_argument("--log", default=None)
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -1470,6 +1481,7 @@ def main():
     names = card_names(b.type)
     a.socket = a.socket or names[0]
     graph = Graph(b, a.dsp_dir, a.rate, handles)
+    graph.clock_tests = a.clock_tests
     try:
         import pulsar_license as plic
         lic_path = os.environ.get("PULSAR_LICENSE") or "/var/lib/snd-pulsar/license"

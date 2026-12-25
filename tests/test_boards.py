@@ -189,6 +189,91 @@ class Counter(unittest.TestCase):
             self.assertAlmostEqual(pl.count_rate(Clock(hz), 0.8), hz, delta=hz * 0.01)
 
 
+class ClockSource(unittest.TestCase):
+    """The card follows another clock, or goes back to its own when that clock does not run."""
+
+    def card(self, name="pulsar2", runs=lambda b: True):
+        b, _, _ = boot(name)
+        b.words = []
+        write = b.write_audio_cfg
+
+        def record(cfg, *a):
+            b.words.append((cfg, b.shadow[5] & 0x1001, bool(b.shadow[0] & 0x10)))
+            write(cfg, *a)
+        b.write_audio_cfg = record
+        b.clock_runs = lambda: runs(b)
+        b.count_clock = lambda: 48000.0
+        return b
+
+    def switch(self, b, source):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return b.clock_source(source, 48000)
+
+    def test_bus_clock_bypasses_the_plate(self):
+        for name in ("pulsar2", "scope"):
+            b = self.card(name)
+            r = self.switch(b, "bus")
+            self.assertEqual((r["source"], r["running"]), ("bus", True))
+            self.assertEqual(b.words, [(0x484, 0x1000, False)])          # written while the clock is stopped
+            self.assertEqual(b.shadow[5] & 0x1001, 0x1000)
+            self.assertTrue(b.shadow[0] & 0x10)                          # and started again
+
+    def test_plate_inputs(self):
+        for code in (1, 3, 5, 7):
+            b = self.card()
+            self.assertEqual(self.switch(b, "plate%d" % code)["source"], "plate%d" % code)
+            self.assertEqual(b.words, [(0x400 | code, 0, False)])
+
+    def test_dead_source_returns_to_the_own_clock(self):
+        b = self.card(runs=lambda b: not b.shadow[5] & 0x1000)
+        r = self.switch(b, "bus")
+        self.assertEqual((r["source"], r["running"], r["tried"]), ("internal", True, "bus"))
+        self.assertEqual(b.words[-1][:2], (0x402, 0))
+        self.assertTrue(b.shadow[0] & 0x10)
+
+    def test_silent_dsp_counts_as_a_dead_source(self):
+        def runs(b):
+            if b.shadow[5] & 0x1000:
+                raise pl.LoaderError("timeout")
+            return True
+        self.assertEqual(self.switch(self.card(runs=runs), "bus")["source"], "internal")
+
+    def test_error_while_switching_returns_to_the_own_clock(self):
+        b = self.card()
+        resync = b.resync_clock
+
+        def fail():
+            if b.shadow[5] & 0x1000:
+                raise pl.LoaderError("fifo stuck")
+            resync()
+        b.resync_clock = fail
+        r = self.switch(b, "bus")
+        self.assertEqual((r["source"], r["tried"]), ("internal", "bus"))
+        self.assertEqual(b.shadow[5] & 0x1000, 0)
+
+    def test_card_that_stays_dead_is_reported(self):
+        self.assertFalse(self.switch(self.card(runs=lambda b: False), "bus")["running"])
+
+    def test_back_to_the_own_clock(self):
+        b = self.card()
+        self.switch(b, "bus")
+        self.assertEqual(self.switch(b, "internal")["source"], "internal")
+        self.assertEqual(b.words[-1][:2], (0x402, 0))
+
+    def test_unknown_source_changes_nothing(self):
+        b = self.card()
+        self.assertRaises(pl.LoaderError, self.switch, b, "adat")
+        self.assertEqual(b.words, [])
+
+    def test_daemon_needs_permission(self):
+        b, _, handles = boot("pulsar2", pcm=True)
+        g = pulsard.Graph(b, DSP_DIR, 48000, handles)
+        self.assertRaises(pulsard.GraphError, g.clock, "bus")
+        g.clock_tests = True
+        b.clock_source = lambda s, r: {"source": s, "rate": r}
+        self.assertEqual(g.clock("bus"), {"source": "bus", "rate": 48000})
+
+
 class Find(unittest.TestCase):
     def test_skips_cards_that_cannot_be_booted(self):
         with tempfile.TemporaryDirectory() as root:

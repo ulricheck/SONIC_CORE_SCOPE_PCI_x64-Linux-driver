@@ -332,6 +332,67 @@ class ClockMixin:
             " HAVARIE(0x100)" if st & 0x100 else ""))
         return st
 
+    # ---- following another clock
+    # "bus": the clock of the connector between the cards. As Sim2k does with its option directExtClk and for all cards
+    #        of an accelerator set (FUN_10c30310): reg5 bit 0x1000, plate word (cfg & ~0xB) | 0x84. [L]
+    # "plate<n>": external source n of the I/O plate, bits 0..2 of its word. Which input each one is: unknown. [?]
+    CLOCK_SOURCES = {"internal": None, "bus": 0x84, "plate1": 1, "plate3": 3, "plate5": 5, "plate7": 7}
+
+    def clock_runs(self):
+        """True when the sample counter of every DSP moves."""
+        for d in range(self.type.num_dsp):
+            a = self.get_value(d, self.syms[d]["wclk"])
+            t = time.monotonic() + 0.1
+            while self.get_value(d, self.syms[d]["wclk"]) == a:
+                if time.monotonic() > t:
+                    return False
+        return True
+
+    def count_clock(self):
+        return count_rate(self.bar)
+
+    def clock_source(self, source, rate):
+        """Take the sample clock from `source`. Goes back to the card's own clock when the DSPs do not run with it.
+        Returns {source, running, rate, status}, after a failure also {tried, tried_rate, tried_status}."""
+        if source not in self.CLOCK_SOURCES:
+            raise LoaderError("clock source must be one of " + ", ".join(self.CLOCK_SOURCES))
+        res, code = {}, self.CLOCK_SOURCES[source]
+        if code is not None:
+            self.stop_clk_sync(); self.sleep(2)
+            (self.bit_set if source == "bus" else self.bit_clr)(5, 0x1000)
+            self.write_audio_cfg(code | 0x400)
+            self.plate_cfg = code
+            self.sleep(300)                            # time to lock
+            try:
+                self.start_clk()
+                self.resync_clock()
+            except LoaderError as e:                   # _clock_state sees that the DSPs do not run
+                print("clock: %s: %s" % (source, e), flush=True)
+                res = dict(self._clock_state(source), running=False)
+            else:
+                res = self._clock_state(source)
+            if res["running"]:
+                return res
+            res = {"tried": source, "tried_rate": res["rate"], "tried_status": res["status"]}
+        self.stop_clk_sync()
+        self.bit_clr(5, 0x1000)
+        self.plate_rate = -1                           # write the plate word in any case
+        try:
+            self.set_rate(rate)
+            if not self.shadow[0] & 0x10:
+                self.start_clk()
+        except LoaderError as e:
+            print("clock: %s" % e, flush=True)
+        return dict(self._clock_state("internal"), **res)
+
+    def _clock_state(self, source):
+        try:
+            running = self.clock_runs()
+        except LoaderError:
+            running = False
+        return {"source": source, "running": running, "rate": round(self.count_clock(), 1),
+                "status": self.read_audio_cfg()}
+
 
 # --------------------------------------------------------------------------- board
 
