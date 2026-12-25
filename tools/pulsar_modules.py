@@ -327,6 +327,7 @@ class Module:
         self.value_slots = {}                # input index -> host value slot (set_in_pad)
         self.exports = {}                    # async out k -> [export header] (cross-DSP async)
         self.export_list_addr = {}           # async out k -> DM address of that header list
+        self.remote = {}                     # input index -> (source, k, header, DM word) of a cross-DSP async wire
         self.loaded = False
 
     @property
@@ -739,7 +740,14 @@ class Rack:
         return self.dsp[dsp].load(path, **kw)
 
     def unload(self, mod):
-        return self.dsp[mod.dsp].unload(mod)
+        ops = []
+        for i in list(mod.remote):
+            ops += self._unexport_async(mod, i)
+        ops += self.dsp[mod.dsp].unload(mod)
+        for la in mod.export_list_addr.values():
+            self.dsp[mod.dsp].dm.free(la)
+        mod.exports, mod.export_list_addr = {}, {}
+        return ops
 
     def connect(self, src, out_pad, dst, in_pad, slot=None):
         """Wire output pad `out_pad` (index among src's outputs: async outs first, then sync outs) to
@@ -747,14 +755,15 @@ class Rack:
         Other DSP, async: export header list (os_sendmsgPX2). Returns ops."""
         c = src.cls
         sd, dd = self.dsp[src.dsp], self.dsp[dst.dsp]
-        ops = []
+        ops, remote = [], None
         if out_pad < c.numAsyncOut:
             k = out_pad
             if src.dsp == dst.dsp:
                 addr = src.seg_mod + c.off_async_out(k)
             else:
-                addr, o = self._export_async(src, k, dst)
+                addr, hdr, o = self._export_async(src, k, dst)
                 ops += o
+                remote = (src, k, hdr, addr)
         else:
             j = out_pad - c.numAsyncOut
             if src.dsp == dst.dsp and not slot:
@@ -762,10 +771,38 @@ class Rack:
             else:
                 addr, o = sd.alloc_sync_output(src, j)
                 ops += o
-        return ops + dd.link_input(dst, in_pad, addr)
+        ops += self.link_input(dst, in_pad, addr)
+        if remote:
+            dst.remote[in_pad] = remote
+        return ops
 
     def disconnect(self, dst, in_pad):
-        return self.dsp[dst.dsp].link_input(dst, in_pad, None)
+        return self.link_input(dst, in_pad, None)
+
+    def link_input(self, dst, in_pad, addr):
+        """Point an input at `addr` (None: silence) and give up the cross-DSP async wire that fed it before."""
+        return self.dsp[dst.dsp].link_input(dst, in_pad, addr) + self._unexport_async(dst, in_pad)
+
+    def _unexport_async(self, dst, in_pad):
+        """Undo _export_async for one input: drop the header from the source's list, free the receiver's word.
+        The new list is in place before the old one is freed."""
+        if in_pad not in dst.remote:
+            return []
+        src, k, hdr, word = dst.remote.pop(in_pad)
+        ops, lst = [], src.exports.get(k, [])
+        if src.loaded and hdr in lst:
+            sd = self.dsp[src.dsp]
+            lst.remove(hdr)
+            old, la = src.export_list_addr.pop(k, -1), 0
+            if lst:
+                la = src.export_list_addr[k] = sd.dm.alloc(len(lst))
+                ops.append(("data", sd.dspno, la, list(lst), "%s: async out %d export list" % (src.name, k)))
+            ops.append(("set", sd.dspno, src.seg_mod + src.cls.off_async_out(k) + 1, (len(lst) << 20) | la,
+                        "%s: async out %d -> %d destinations" % (src.name, k, len(lst))))
+            if old >= 0:
+                sd.dm.free(old)
+        self.dsp[dst.dsp].dm.free(word)
+        return ops
 
     def _export_async(self, src, k, dst):
         """FUN_10c15d60 -> pluto FUN_10c3b440 [C]: receiver gets a DM word, src's exports list gets a header."""
@@ -782,7 +819,7 @@ class Rack:
         ops = [("data", sd.dspno, la, list(lst), "%s: async out %d export list" % (src.name, k)),
                ("set", sd.dspno, src.seg_mod + src.cls.off_async_out(k) + 1, (len(lst) << 20) | la,
                 "%s: async out %d -> %d destinations" % (src.name, k, len(lst)))]
-        return slot, ops
+        return slot, hdr, ops
 
     # ---- parameters
     def set_in_pad(self, mod, i, value):
@@ -800,12 +837,12 @@ class Rack:
             ops.append(("set", d.dspno, slot, value, "%s.%s value" % (mod.name, pad.short or i)))
             if pad.sync:
                 ops.append(("set", d.dspno, slot + 1, value, "%s.%s value (2nd half)" % (mod.name, pad.short)))
-            return ops + d.link_input(mod, i, slot)
+            return ops + self.link_input(mod, i, slot)
         ops.append(("set", d.dspno, slot, value, "%s.%s value" % (mod.name, pad.short or i)))
         if pad.sync:
             ops.append(("set", d.dspno, slot + 1, value, "%s.%s value (2nd half)" % (mod.name, pad.short)))
         if mod.inputs.get(i) != slot:            # a wire has been here since the slot was made
-            ops += d.link_input(mod, i, slot)
+            ops += self.link_input(mod, i, slot)
         return ops
 
     def set_out_pad(self, mod, k, value):
