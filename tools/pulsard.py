@@ -1461,6 +1461,8 @@ def main():
                          "/var/lib/snd-pulsar/current-project[-<type>].json, none with --dry-run)")
     ap.add_argument("--untested", action="store_true", help="allow a card type without tested support; needs --resource")
     ap.add_argument("--board", choices=sorted(boards.TYPES), help="card type of --dry-run (default pulsar2)")
+    ap.add_argument("--clock", default="internal", choices=sorted(pl.Board.CLOCK_SOURCES),
+                    help="sample clock; the outside clock must have the rate given with --rate")
     ap.add_argument("--clock-tests", action="store_true", help="allow the command clock (other clock sources, experiment)")
     ap.add_argument("--dry-run", action="store_true", help="simulated card (development)")
     ap.add_argument("--log", default=None)
@@ -1478,6 +1480,13 @@ def main():
     if not ok or handles is None:
         print("pulsard: card boot failed", file=sys.stderr)
         return 1
+    if a.clock != "internal":
+        r = b.clock_source(a.clock, a.rate)
+        print("pulsard: clock %s, %.0f Hz%s" % (
+            r["source"], r["rate"], " (%s does not run)" % a.clock if r["source"] != a.clock else ""), flush=True)
+        if not r["running"] and not a.dry_run:
+            print("pulsard: the DSPs do not run", file=sys.stderr)
+            return 1
     names = card_names(b.type)
     a.socket = a.socket or names[0]
     graph = Graph(b, a.dsp_dir, a.rate, handles)

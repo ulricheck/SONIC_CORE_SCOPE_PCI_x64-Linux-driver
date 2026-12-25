@@ -333,13 +333,12 @@ class ClockMixin:
         return st
 
     # ---- following another clock
-    # "bus": the clock of the connector between the cards. As Sim2k does with its option directExtClk and for all cards
-    #        of an accelerator set (FUN_10c30310): reg5 bit 0x1000, plate word (cfg & ~0xB) | 0x84. [L]
-    # "plate<n>": external source n of the I/O plate, bits 0..2 of its word. Which input each one is: unknown. [?]
-    # "bus48", "own44": controls. bus48 is bus with the plate's own clock at 48 kHz, own44 the plate's own 44.1 kHz.
-    #        All leave the DSP system at the daemon's rate, so pitch and filters are off when the clock differs.
-    CLOCK_SOURCES = {"internal": None, "bus": (0x84, True), "bus48": (0x02, True), "own44": (0x04, False),
-                     "plate1": (1, False), "plate3": (3, False), "plate5": (5, False), "plate7": (7, False)}
+    # "word": plate word 3, the word clock input of the Sync Plate. Measured on two cards joined by the bus cable: both
+    #         run with it, also the one without the Sync Plate.
+    # "bus":  the same clock without the plate, as Sim2k does with its option directExtClk (FUN_10c30310): reg5 bit
+    #         0x1000, plate word (cfg & ~0xB) | 0x84. Measured: same rate as "word".
+    # Plate words 1, 5 and 7 gave no usable clock there (12 to 38 kHz, no lock).
+    CLOCK_SOURCES = {"internal": (None, False), "word": (0x03, False), "bus": (0x84, True)}
 
     def clock_runs(self):
         """True when the sample counter of every DSP moves."""
@@ -359,35 +358,29 @@ class ClockMixin:
         Returns {source, running, rate, status}, after a failure also {tried, tried_rate, tried_status}."""
         if source not in self.CLOCK_SOURCES:
             raise LoaderError("clock source must be one of " + ", ".join(self.CLOCK_SOURCES))
-        res = {}
-        if source != "internal":
-            code, direct = self.CLOCK_SOURCES[source]
+        res = self._switch_clock(source, rate)
+        if res["running"] or source == "internal":
+            return res
+        return dict(self._switch_clock("internal", rate), tried=source, tried_rate=res["rate"],
+                    tried_status=res["status"])
+
+    def _switch_clock(self, source, rate):
+        """No set_rate here: its messages stopped the DSPs of running cards. The DSP system keeps its rate."""
+        code, direct = self.CLOCK_SOURCES[source]
+        if code is None:
+            code = RATE_BITS[rate]
+        try:
             self.stop_clk_sync(); self.sleep(2)
             (self.bit_set if direct else self.bit_clr)(5, 0x1000)
             self.write_audio_cfg(code | 0x400)
             self.plate_cfg = code
             self.sleep(300)                            # time to lock
-            try:
-                self.start_clk()
-                self.resync_clock()
-            except LoaderError as e:                   # _clock_state sees that the DSPs do not run
-                print("clock: %s: %s" % (source, e), flush=True)
-                res = dict(self._clock_state(source), running=False)
-            else:
-                res = self._clock_state(source)
-            if res["running"]:
-                return res
-            res = {"tried": source, "tried_rate": res["rate"], "tried_status": res["status"]}
-        self.stop_clk_sync()
-        self.bit_clr(5, 0x1000)
-        self.plate_set(RATE_BITS[rate])
-        self.sleep(300)
-        self.start_clk()                               # the DSPs answer only with a running clock
-        try:
-            self.set_rate(rate, write_plate=False)
-        except LoaderError as e:
-            print("clock: %s" % e, flush=True)
-        return dict(self._clock_state("internal"), **res)
+            self.start_clk()
+            self.resync_clock()
+        except LoaderError as e:                       # the DSPs do not take messages: not running
+            print("clock: %s: %s" % (source, e), flush=True)
+            return dict(self._clock_state(source), running=False)
+        return self._clock_state(source)
 
     def _clock_state(self, source):
         try:

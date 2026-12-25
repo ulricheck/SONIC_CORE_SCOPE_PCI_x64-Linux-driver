@@ -218,17 +218,23 @@ class ClockSource(unittest.TestCase):
             self.assertEqual(b.shadow[5] & 0x1001, 0x1000)
             self.assertTrue(b.shadow[0] & 0x10)                          # and started again
 
-    def test_plate_inputs(self):
-        for code in (1, 3, 5, 7):
-            b = self.card()
-            self.assertEqual(self.switch(b, "plate%d" % code)["source"], "plate%d" % code)
-            self.assertEqual(b.words, [(0x400 | code, 0, False)])
+    def test_word_clock(self):
+        b = self.card()
+        self.assertEqual(self.switch(b, "word")["source"], "word")
+        self.assertEqual(b.words, [(0x403, 0, False)])
 
-    def test_controls_tell_the_cable_from_the_own_crystal(self):
-        for source, word, bit in (("bus48", 0x402, 0x1000), ("own44", 0x404, 0)):
-            b = self.card()
-            self.assertEqual(self.switch(b, source)["source"], source)
-            self.assertEqual(b.words, [(word, bit, False)])
+    def test_way_back_sends_no_setup_messages(self):
+        """On both cards the rate setup stopped the DSPs of a running card, the plain switch never did."""
+        b = self.card()
+        self.switch(b, "word")
+        b.sysmsg = None
+        self.assertTrue(self.switch(b, "internal")["running"])
+
+    def test_own_clock_at_the_rate_of_the_daemon(self):
+        b = self.card()
+        with contextlib.redirect_stdout(io.StringIO()):
+            b.clock_source("internal", 44100)
+        self.assertEqual(b.words, [(0x404, 0, False)])
 
     def test_dead_source_returns_to_the_own_clock(self):
         b = self.card(runs=lambda b: not b.shadow[5] & 0x1000)
@@ -243,23 +249,6 @@ class ClockSource(unittest.TestCase):
                 raise pl.LoaderError("timeout")
             return True
         self.assertEqual(self.switch(self.card(runs=runs), "bus")["source"], "internal")
-
-    def test_dsps_are_only_asked_while_the_clock_runs(self):
-        """The simulated card answers without a clock, a real one does not."""
-        b = self.card()
-        ask = b.sysmsg
-
-        def sysmsg(*a):
-            if not b.shadow[0] & 0x10:
-                raise pl.LoaderError("asked a DSP without a clock")
-            return ask(*a)
-        b.sysmsg = sysmsg
-        self.switch(b, "bus")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            b.clock_source("internal", 48000)
-        self.assertNotIn("without a clock", out.getvalue())
-        self.assertEqual(b.words[-1][:2], (0x402, 0))
 
     def test_error_while_switching_returns_to_the_own_clock(self):
         b = self.card()
