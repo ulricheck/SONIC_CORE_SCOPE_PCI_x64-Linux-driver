@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""SCOPE devices with a MIDI input, built on simulated cards. Needs the installed DSP modules and devices.
+The simulated cards execute no DSP code; the licence stub only lets the loader run its normal path."""
+import os
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_boards as tb  # noqa: E402
+import pulsard  # noqa: E402
+
+DEVICES = "/var/lib/snd-pulsar/devices"
+EZ, MINI, MKII, BIG = ("Synths/%s.dev" % n for n in ("EZSynth", "miniscope", "miniscope MKII", "MINIMAX"))
+FX = "Effects/Mono/Dynamic"
+
+
+class Lic:
+    entries = []
+
+    def find(self, seg_id):
+        return self
+
+    def unlock_values(self, seg_id):
+        return 1, 2, None
+
+
+@unittest.skipUnless(os.path.exists(os.path.join(DEVICES, EZ)), "needs the installed SCOPE devices")
+class MidiDevices(unittest.TestCase):
+    def graph(self, board="scope", licence=True):
+        b, _, handles = tb.boot(board, pcm=True, rate=44100)
+        g = pulsard.Graph(b, tb.DSP_DIR, 44100, handles)
+        g.devices_dir = DEVICES
+        g.midi_dsp = 2
+        import pulsar_midi
+        mod, ops, _ = pulsar_midi.midi_source_ops(g.rack, 2, tb.DSP_DIR)
+        g.execute(ops)
+        g.add_node("module", "PC MIDI In", mod, fixed=True, nid="pc_midi")
+        if licence:
+            g.set_licence(Lic())
+        return g
+
+    @staticmethod
+    def inner(g, dev, name):
+        return [g.nodes[n].mod for k, n in g.nodes[dev].dev["inner"].items() if k.split("/")[-1] == name]
+
+    def test_whole_synth_sits_beside_the_midi_input(self):
+        for board in ("scope", "pulsar2"):
+            for file in (EZ, MINI, MKII):
+                g = self.graph(board)
+                dev = g.load_device(file)
+                self.assertEqual({g.nodes[n].dsp for n in g.nodes[dev].dev["inner"].values()}, {2})
+                self.assertEqual(g.nodes[dev].dev["dsps"], [2])
+
+    def test_midi_reaches_note_and_controller_input_without_leaving_the_dsp(self):
+        g = self.graph()
+        dev = g.load_device(EZ)
+        sent, run = [], g.execute
+        g.execute = lambda ops: (sent.extend(ops), run(ops))
+        g.connect("pc_midi", 0, dev, g.nodes[dev].dev["in_names"].index("MIDI"))
+        src = g.nodes["pc_midi"].mod
+        out = src.seg_mod + src.cls.off_async_out(0)
+        pads = {g.nodes[n].mod.seg_mod + g.nodes[n].mod.cls.off_input(i) for n, i in g._dst_eps(dev, 0)}
+        self.assertEqual(len(pads), 2)
+        self.assertEqual({(op[1], op[2]) for op in sent if op[0] == "set" and op[3] == out}, {(2, a) for a in pads})
+        self.assertEqual({op[1] for op in sent}, {2})
+
+    def test_moved_switches_leave_nothing_behind(self):
+        for file in (EZ, MINI, MKII):
+            g = self.graph()
+            before = g.dsp_load()
+            dev = g.load_device(file)
+            switches = [q for q in g.nodes[dev].dev["params_list"] if any(t.get("kind") == "switch" for t in q["targets"])]
+            self.assertGreater(len(switches), 1)
+            seen = []
+            for _ in range(2):              # the first round may reserve a value slot per input set for the first time
+                for q in switches:
+                    for v in (q["min"], q["max"], q["default"]):
+                        g.set_param(dev, q["name"], v)
+                seen.append(g.dsp_load())
+            self.assertEqual(seen[0], seen[1], file)
+            g.unload(dev)
+            self.assertEqual(g.dsp_load(), before, file)
+
+    def test_one_voice_unless_asked(self):
+        g = self.graph()
+        one = g.load_device(EZ)
+        self.assertEqual([m.voices for m in self.inner(g, one, "Mixer 16")], [1])
+        self.assertEqual(len(self.inner(g, one, "MM Osc 6")), 1)
+        g.unload(one)
+        two = g.load_device(EZ, voices=2)
+        self.assertEqual([m.voices for m in self.inner(g, two, "MVC Easy 16")], [2])
+        self.assertEqual(len(self.inner(g, two, "MM Osc 6#v1")), 1)
+        with self.assertRaises(pulsard.GraphError):
+            g.load_device(EZ, voices=0)
+
+    def test_load_of_the_dsp_matches_the_plan(self):
+        for file, voices in ((EZ, 1), (EZ, 2), (MINI, 1)):
+            g = self.graph()
+            before = g.dsp_load()[2]["cycles"]
+            dev = g.load_device(file, voices=voices)
+            self.assertEqual(g.dsp_load()[2]["cycles"] - before, g.nodes[dev].dev["plan"]["dsp_cycles"])
+
+    def test_stored_tables_are_uploaded_and_the_tuning_is_left_alone(self):
+        g = self.graph()
+        sent = []
+        run = g.execute
+        g.execute = lambda ops: (sent.extend(ops), run(ops))
+        dev = g.load_device(MINI)
+        mvc, = self.inner(g, dev, "Midi Voice Control 162")
+        self.assertEqual(sorted(mvc.tables), [6, 7])            # velocity, aftertouch; 1 = tuning, all zero in the file
+        stored = {(t["key"].split("/")[-1], t["in"]): t["values"] for t in g.nodes[dev].dev["plan"]["tables"]}
+        addr, n = mvc.tables[6]
+        data = [op for op in sent if op[0] == "data" and op[2] == addr]
+        self.assertEqual(data[0][3], [v & 0xFFFFFFFF for v in stored["Midi Voice Control 162", 6]])
+        self.assertEqual(n, 128)
+
+    def test_unload_gives_everything_back(self):
+        for file in (EZ, MINI, MKII):
+            g = self.graph()
+            before = g.dsp_load()
+            for _ in range(3):
+                dev = g.load_device(file, voices=1)
+                g.connect("pc_midi", 0, dev, 0)
+                g.connect(dev, 0, "n2", 0)
+                g.unload(dev)
+                g.connect("n4", 0, "n2", 0)
+            after = g.dsp_load()
+            self.assertEqual(after, before)
+            self.assertFalse([n for n in g.nodes.values() if not n.fixed])
+
+    def test_too_big_or_elsewhere_is_refused_and_leaves_nothing(self):
+        g = self.graph()
+        before = g.dsp_load()
+        with self.assertRaisesRegex(pulsard.GraphError, "one DSP"):
+            g.load_device(BIG)
+        with self.assertRaisesRegex(pulsard.GraphError, "one DSP"):
+            g.load_device(EZ, voices=16)
+        with self.assertRaisesRegex(pulsard.GraphError, "DSP2"):
+            g.load_device(EZ, dsp=3)
+        first = g.load_device(MINI)
+        with self.assertRaisesRegex(pulsard.GraphError, "one DSP"):
+            g.load_device(MINI, voices=2)
+        g.unload(first)
+        self.assertEqual(g.dsp_load(), before)
+
+    def test_licence_is_still_needed(self):
+        g = self.graph(licence=False)
+        with self.assertRaisesRegex(pulsard.GraphError, "licence"):
+            g.load_device(EZ)
+
+    def test_every_control_can_be_moved(self):
+        for file, voices in ((EZ, 2), (MINI, 1), (MKII, 1)):
+            g = self.graph()
+            dev = g.load_device(file, voices=voices)
+            for q in list(g.nodes[dev].dev["params_list"]):
+                lo, hi = (q["val_min"], q["val_max"]) if q.get("min") is None else (q["min"], q["max"])
+                for v in (lo, hi, q.get("default")):
+                    if v is not None:
+                        g.set_param(dev, q["name"], v)
+            self.assertEqual(g.nodes[dev].dev["dsps"], [2], file)
+            self.assertEqual({m.voices for m in self.inner(g, dev, "Mixer 16")}, {voices})
+
+    def test_project_keeps_the_voices(self):
+        g = self.graph()
+        dev = g.load_device(EZ, voices=2)
+        g.connect("pc_midi", 0, dev, 0)
+        prj = g.export_project()
+        h = self.graph()
+        r = h.import_project(prj)
+        self.assertEqual(r["errors"], [])
+        new = r["ids"][dev]
+        self.assertEqual([m.voices for m in self.inner(h, new, "Mixer 16")], [2])
+        self.assertEqual(h.wires[(new, 0)], ("pc_midi", 0))
+
+    def test_effects_are_loaded_as_before(self):
+        g = self.graph()
+        f = sorted(x for x in os.listdir(os.path.join(DEVICES, FX)) if x.endswith(".dev"))[0]
+        dev = g.load_device(os.path.join(FX, f))
+        self.assertNotIn("voices", g.nodes[dev].dev["plan"])
+        with self.assertRaisesRegex(pulsard.GraphError, "voices"):
+            g.load_device(os.path.join(FX, f), voices=2)
+
+    def test_list_offers_what_fits(self):
+        row = pulsard._survey_one(os.path.join(DEVICES, EZ), tb.DSP_DIR, DEVICES)
+        self.assertEqual((row["midi"], row["cycles"], row["voices_max"]), (True, 265, 16))
+        big = pulsard._survey_one(os.path.join(DEVICES, BIG), tb.DSP_DIR, DEVICES)
+        g = self.graph()
+        g._pc_delay_ok = True
+        g._devices = [row, big]
+        self.assertEqual([r["name"] for r in g._devices_usable()], ["EZSynth"])
+
+
+if __name__ == "__main__":
+    unittest.main()
