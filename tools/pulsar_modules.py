@@ -804,6 +804,8 @@ class Rack:
         ops.append(("set", d.dspno, slot, value, "%s.%s value" % (mod.name, pad.short or i)))
         if pad.sync:
             ops.append(("set", d.dspno, slot + 1, value, "%s.%s value (2nd half)" % (mod.name, pad.short)))
+        if mod.inputs.get(i) != slot:            # a wire has been here since the slot was made
+            ops += d.link_input(mod, i, slot)
         return ops
 
     def set_out_pad(self, mod, k, value):
