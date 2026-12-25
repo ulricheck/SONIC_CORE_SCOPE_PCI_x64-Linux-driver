@@ -407,11 +407,11 @@ class Graph:
         if ep is None:
             ops = self.rack.disconnect(dn.mod, i)
         elif self.nodes[ep[0]].kind == "pc_delay":          # tap k -> PC window slot (broadcast)
-            ops = self.rack.dsp[dn.dsp].link_input(dn.mod, i, self.nodes[ep[0]].pcd.tap_addr(ep[1]))
+            ops = self.rack.link_input(dn.mod, i, self.nodes[ep[0]].pcd.tap_addr(ep[1]))
         elif ep[0] == "pc_play":
             if ep[1] not in (0, 1):
                 raise GraphError("pc_play has outputs 0 and 1")
-            ops = self.rack.dsp[dn.dsp].link_input(dn.mod, i, 0xC000 + 2 * pl.PLAY_SLOTS[ep[1]])  # broadcast
+            ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.PLAY_SLOTS[ep[1]])  # broadcast
         else:
             ops = self.rack.connect(self.nodes[ep[0]].mod, ep[1], dn.mod, i)
         self.execute(ops)
