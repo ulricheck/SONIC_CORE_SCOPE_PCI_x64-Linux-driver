@@ -281,6 +281,7 @@ class ClockMixin:
             "n/a" if sn is None else "0x%08x" % sn,
             "n/a" if inf is None else "0x%04x" % ((inf >> 16) & 0xFFFF)))
         bp = self.get_value(0, self.syms[0]["backplateID"]) & 0x3F   # vt+0x164 -> vt+0x280
+        self.plate_id = bp
         print("  backplateID = 0x%02x%s" % (bp, "" if bp == PPLATE_ID else "  (NOT PPlate, cfg may be wrong)"))
         self.plate_rate, self.plate_cfg = -1, 4        # PPlate vt+0x10 FUN_10c08de0
         self.plate_set(0x84)                           # -> stop/realign, write 0x484, startClk
@@ -1007,8 +1008,6 @@ def boot_card(args, bar=None):
     bar = bar or open_bar(args)
     b = Board(bar, verbose=args.verbose, dry_run=args.dry_run,
               untested=bool(args.resource and getattr(args, "untested", False)))
-    if (args.pcm or args.tone) and not b.type.hardware:
-        raise LoaderError("no audio graph for %s: its I/O plate is not known yet" % b.type.title)
     print("[1/5] open/init registers")
     b.open_init()
     print("[2/5] reset DSPs")
@@ -1035,6 +1034,9 @@ def boot_card(args, bar=None):
         b.finish_run(irq=args.irq, rate=44100)
         if args.rate != 44100 or args.clock != "internal":
             b.set_rate(args.rate, args.clock)
+        if (args.pcm or args.tone) and not (args.dry_run or b.type.hardware) and b.plate_id not in boards.P_PLATES:
+            raise LoaderError("no audio graph for I/O plate 0x%02x (%s)"
+                              % (b.plate_id, boards.PLATES.get(b.plate_id, "unknown")))
         if args.pcm:
             if not (args.irq and args.bus_master):
                 raise LoaderError("--pcm needs --irq and --bus-master")

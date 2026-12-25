@@ -28,6 +28,7 @@ SCOPE = BoardType("scope", "Scope (14 DSPs)", 0x0200, 2, 14, 2, 2,
                   ["scopeos0.21k", "scopeos.21k", "scopeos2.21k", "scopeos.21k"], False, async_fifo=0x39)
 # I/O plates by backplateID. All of these take the 11 bit config word of the PPlate; any other needs its own code.
 PLATES = {2: "PPlate", 3: "PPlatePlus", 4: "CPlate2", 0x0A: "ZPlate", 0x0B: "ZPlatePlus", 0x19: "PPlate", 0x3B: "ZPlate"}
+P_PLATES = (2, 3, 0x19)          # plates served by the P2_*.dsp input and output modules
 TYPES = {t.name: t for t in (PULSAR2, SCOPE)}
 
 

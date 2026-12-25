@@ -431,7 +431,7 @@ def uc_magic_ops(uc_syms, mod_dsp, magic_addr, mid, key, label="", uc_dsp=UC_DSP
     ]
 
 
-def unlock_hook(lic, uc_syms):
+def unlock_hook(lic, uc_syms, uc_dsp=UC_DSP):
     """Callable for pulsar_modules PlutoDsp.load(..., unlock=...): returns the uC ops for a freshly
     placed module, [] for unlicensed modules; raises LicenseError when the licence is missing."""
     def hook(mod):
@@ -440,7 +440,7 @@ def unlock_hook(lic, uc_syms):
         if off is None or seg_id is None:
             return []
         mid, key, _e = lic.unlock_values(seg_id)
-        return uc_magic_ops(uc_syms, mod.dsp, mod.seg_mod + off, mid, key, mod.name)
+        return uc_magic_ops(uc_syms, mod.dsp, mod.seg_mod + off, mid, key, mod.name, uc_dsp)
     return hook
 
 

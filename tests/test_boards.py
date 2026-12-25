@@ -15,6 +15,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import pulsar_boards as boards  # noqa: E402
 import pulsar_loader as pl  # noqa: E402
 import pulsar_modules as pm  # noqa: E402
+import pulsar_license as plic  # noqa: E402
+import pulsar_midi  # noqa: E402
+import pulsard  # noqa: E402
 import sc_decode  # noqa: E402
 
 DSP_DIR = os.environ.get("PULSAR_DSP_DIR") or "/var/lib/snd-pulsar/dsp"
@@ -245,16 +248,66 @@ class Boot(unittest.TestCase):
         self.assertFalse([v for v in card.writes(1) if v], "block interrupt enabled")
         self.assertFalse([v for v in card.writes(0) if v & 0x80], "bus master enabled")
 
-    def test_no_audio_graph_for_an_unknown_plate(self):
-        for kw in ({"pcm": True}, {"tone": 440.0}):
+    def test_audio_graph_needs_a_p_plate(self):
+        ask = dict(dry_run=False, untested=True, resource="/dev/snd/given", pcm=True)
+        for plate, good in ((2, True), (3, True), (0x19, True), (4, False), (0x3F, False)):
+            card = ProbedCard(boards.SCOPE, plate=plate)
+            card.status = 0x20 | 1
+            if good:
+                self.assertIn("ano", boot(None, bar=card, **ask)[2])
+                continue
             with self.assertRaisesRegex(pl.LoaderError, "I/O plate"):
-                boot("scope", **kw)
+                boot(None, bar=card, **ask)
 
     def test_unknown_id_is_refused(self):
         card = FakeCard(3)
         with self.assertRaisesRegex(pl.LoaderError, "board id 3"):
             boot(None, dry_run=False, bar=card)
         self.assertEqual(card.writes, [])
+
+
+class Daemon(unittest.TestCase):
+    def graph(self, board):
+        b, _, handles = boot(board, pcm=True)
+        return pulsard.Graph(b, DSP_DIR, 48000, handles)
+
+    def test_every_card_has_its_own_names(self):
+        self.assertEqual(pulsard.card_names(boards.PULSAR2),
+                         ("/run/pulsard.sock", "/var/lib/snd-pulsar/current-project.json", "Pulsar2 MIDI"))
+        self.assertFalse(set(pulsard.card_names(boards.PULSAR2)) & set(pulsard.card_names(boards.SCOPE)))
+
+    def test_automatic_placement_uses_all_dsps(self):
+        for name, order in (("pulsar2", [2, 3, 4, 5, 1, 0]), ("scope", list(range(2, 14)) + [1, 0])):
+            g = self.graph(name)
+            self.assertEqual(list(g.dsp_order), order)
+            used = [g.nodes[g.load("LINVOL.dsp")].dsp for _ in range(len(order) - 2)]
+            self.assertEqual(used, order[:-2])
+
+    def test_status_tells_the_board(self):
+        self.assertEqual([self.graph(n).status()["board"] for n in ("pulsar2", "scope")], ["pulsar2", "scope"])
+
+    def test_licence_goes_through_the_right_dsp(self):
+        class Lic:
+            def unlock_values(self, seg_id):
+                return 1, 2, None
+
+        cls = next(c for c in (pm.ModuleClass(os.path.join(DSP_DIR, f)) for f in ("SC-EQ6M.dsp", "SC-LA2M.dsp"))
+                   if plic.needs_unlock(c))
+        for name, uc in (("pulsar2", 5), ("scope", 2)):
+            g = self.graph(name)
+            g.set_licence(Lic())
+            seen = []
+            g.execute = lambda ops: seen.extend(ops)
+            g.load(cls.name, dsp=4)
+            magic = [op for op in seen if op[0] == "set" and "uC command" in str(op[-1])]
+            self.assertEqual([op[1] for op in magic], [uc])
+            self.assertEqual(magic[0][2], g.b.syms[uc]["ucCmdOut"])
+
+    def test_midi_source_loads(self):
+        for name in ("pulsar2", "scope"):
+            g = self.graph(name)
+            mod, ops, info = pulsar_midi.midi_source_ops(g.rack, 2, DSP_DIR)
+            self.assertTrue(ops)
 
 
 class Linker(unittest.TestCase):

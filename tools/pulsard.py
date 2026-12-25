@@ -48,6 +48,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pulsar_boards as boards   # noqa: E402
 import pulsar_loader as pl       # noqa: E402
 import pulsar_modules as pm      # noqa: E402
 import pulsar_delay as pdl       # noqa: E402  (host delay atoms of SCOPE devices, docs/pc_delay.md)
@@ -124,6 +125,14 @@ def _survey_one(path, dsp_dir, devices_dir):
     return row
 
 
+def card_names(board):
+    """Default socket, autosave file and MIDI client name of the card's daemon."""
+    if board is boards.PULSAR2:
+        return "/run/pulsard.sock", "/var/lib/snd-pulsar/current-project.json", "Pulsar2 MIDI"
+    return ("/run/pulsard-%s.sock" % board.name, "/var/lib/snd-pulsar/current-project-%s.json" % board.name,
+            "%s MIDI" % board.name.capitalize())
+
+
 class Node:
     def __init__(self, nid, kind, title, mod=None, dsp=None, fixed=False):
         self.id, self.kind, self.title, self.mod, self.dsp, self.fixed = nid, kind, title, mod, dsp, fixed
@@ -192,6 +201,7 @@ class Graph:
     def __init__(self, board, dsp_dir, rate, handles):
         self.b, self.dsp_dir, self.rate = board, dsp_dir, rate
         self.rack = handles["rack"]
+        self.dsp_order = tuple(range(2, board.type.num_dsp)) + (1, 0)      # DSP0/1 (analog I/O) last
         self.nodes, self.wires, self.values = {}, {}, {}     # wires: (dst, in) -> (src, out)
         self.lock = threading.Lock()
         self._next = 1
@@ -278,6 +288,12 @@ class Graph:
                         "dm_free": sum(n for _, n in d.dm.free_ranges())})
         return out
 
+    def set_licence(self, lic):
+        import pulsar_license as plic
+        uc = self.b.type.uc_dsp
+        syms = {k: self.rack.dsp[uc].sym(k) for k in ("ucMagicDest", "ucDataOut", "ucBytePosOut", "ucCmdOut")}
+        self.lic, self.unlock = lic, plic.unlock_hook(lic, syms, uc)
+
     def execute(self, ops):
         pm.execute(self.b, ops)
 
@@ -287,7 +303,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"rate": self.rate, "dsps": self.dsp_load(),
+        return {"board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -339,7 +355,7 @@ class Graph:
         budget = CORE_CLOCK / self.rate * (1 - CYCLE_RESERVE)
         need = cycles(cls) + (cls.syncCycles >> 16) * (voices or 0)
         best = None
-        for d in (2, 3, 4, 5, 1, 0):                # keep DSP0/1 (analog I/O) for last
+        for d in self.dsp_order:
             cyc = self._dsp_cycles(d)
             if cyc + need <= budget and (best is None or cyc < best[1]):
                 best = (d, cyc)
@@ -540,18 +556,19 @@ class Graph:
 
     # ---- MIDI from the PC (ALSA sequencer client "Pulsar2 MIDI" -> SNC2MIDI FIFO, docs/midi_synths.md)
     def start_midi(self, dsp=2):
+        name = card_names(self.b.type)[2]
         import pulsar_midi as pmid
         mod, ops, info = pmid.midi_source_ops(self.rack, dsp, self.dsp_dir)
         self.execute(ops)
         nid = self.add_node("module", "PC MIDI In", mod, fixed=True, nid="pc_midi")
         self.midi_fifo = pmid.ScopeMidiFifo(self.b, info, lock=self.lock)
         try:
-            self.midi_bridge = pmid.MidiBridge(self.midi_fifo, "Pulsar2 MIDI")
+            self.midi_bridge = pmid.MidiBridge(self.midi_fifo, name)
         except Exception as e:                     # no ALSA sequencer (e.g. dry run in a container)
             print("pulsard: MIDI client unavailable: %s" % e, flush=True)
             return nid
         threading.Thread(target=self.midi_bridge.serve, daemon=True, name="midi").start()
-        print("pulsard: ALSA MIDI client 'Pulsar2 MIDI' ready (PC MIDI In on DSP%d)" % dsp, flush=True)
+        print("pulsard: ALSA MIDI client '%s' ready (PC MIDI In on DSP%d)" % (name, dsp), flush=True)
         return nid
 
     # built-in instruments made of unprotected SCOPE modules (factory synths carry copy-protection atoms)
@@ -809,7 +826,7 @@ class Graph:
                 load[m["fixed_dsp"]] += m["cycles"] or 0
             else:
                 free.append(m)
-        order = (2, 3, 4, 5, 1, 0)
+        order = self.dsp_order
         need = sum(m["cycles"] or 0 for m in free)
         if dsp is not None:
             for m in free:
@@ -817,9 +834,10 @@ class Graph:
             return out
         if not free:
             return out
-        # many host delay lines = many capture slots: only DSP5's sync block can grow past 11 (pc_delay.md §6)
-        if len(p.get("pc_delays") or []) > 8 and load[5] + need <= budget:
-            return dict(out, **{m["key"]: 5 for m in free})
+        # many host delay lines = many capture slots: only the last DSP's sync block can grow past 11 (pc_delay.md §6)
+        last = len(self.rack.dsp) - 1
+        if len(p.get("pc_delays") or []) > 8 and load[last] + need <= budget:
+            return dict(out, **{m["key"]: last for m in free})
         fits = [d for d in order if load[d] + need <= budget]
         near = [d for d in (prefer or ()) if d in fits]        # a growing device stays where it is
         if grow and not near:
@@ -1417,7 +1435,7 @@ def sd_notify(msg):
 
 def main():
     ap = argparse.ArgumentParser(description="Pulsar II DSP daemon")
-    ap.add_argument("--socket", default="/run/pulsard.sock")
+    ap.add_argument("--socket", help="default /run/pulsard.sock (Pulsar II), /run/pulsard-<type>.sock (other cards)")
     ap.add_argument("--group", default="audio", help="group allowed to use the socket")
     ap.add_argument("--resource", help="hwdep device (/dev/snd/hwC<n>D0); default: auto")
     ap.add_argument("--dsp-dir", default=pl.DEFAULT_DSP_DIR)
@@ -1430,7 +1448,9 @@ def main():
     ap.add_argument("--no-midi", action="store_true", help="no ALSA MIDI client / PC MIDI In node")
     ap.add_argument("--state", default=None,
                     help="autosave of the current rack, restored at start ('' disables; default "
-                         "/var/lib/snd-pulsar/current-project.json, none with --dry-run)")
+                         "/var/lib/snd-pulsar/current-project[-<type>].json, none with --dry-run)")
+    ap.add_argument("--untested", action="store_true", help="allow a card type without tested support; needs --resource")
+    ap.add_argument("--board", choices=sorted(boards.TYPES), help="card type of --dry-run (default pulsar2)")
     ap.add_argument("--dry-run", action="store_true", help="simulated card (development)")
     ap.add_argument("--log", default=None)
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -1441,19 +1461,20 @@ def main():
     args = argparse.Namespace(dry_run=a.dry_run, log=a.log or ("/dev/null" if a.dry_run else None),
                               resource=a.resource, dsp_dir=a.dsp_dir, verbose=a.verbose, bus_master=True,
                               irq=True, no_finish=False, rate=a.rate, clock="internal", pcm=True, tone=None,
-                              volume=a.volume, monitor=None if a.no_monitor else a.monitor)
+                              volume=a.volume, monitor=None if a.no_monitor else a.monitor,
+                              untested=a.untested, board=a.board)
     b, ok, handles = pl.boot_card(args)
     if not ok or handles is None:
         print("pulsard: card boot failed", file=sys.stderr)
         return 1
+    names = card_names(b.type)
+    a.socket = a.socket or names[0]
     graph = Graph(b, a.dsp_dir, a.rate, handles)
     try:
         import pulsar_license as plic
         lic_path = os.environ.get("PULSAR_LICENSE") or "/var/lib/snd-pulsar/license"
         if plic.key_files(lic_path) and getattr(b, "uc_serial", None) is not None:
-            graph.lic = plic.License(lic_path, b.uc_serial, b.uc_info)
-            syms = {k: graph.rack.dsp[plic.UC_DSP].sym(k) for k in ("ucMagicDest", "ucDataOut", "ucBytePosOut", "ucCmdOut")}
-            graph.unlock = plic.unlock_hook(graph.lic, syms)
+            graph.set_licence(plic.License(lic_path, b.uc_serial, b.uc_info))
             print("pulsard: SCOPE licence loaded (%d valid entries)" % sum(1 for e in graph.lic.entries if e.valid),
                   flush=True)
     except Exception as e:
@@ -1471,7 +1492,7 @@ def main():
             graph.devices_dir = os.path.abspath(cand)
             break
     if a.state is None:
-        a.state = "" if a.dry_run else "/var/lib/snd-pulsar/current-project.json"
+        a.state = "" if a.dry_run else names[1]
     if a.state:
         graph.state_file = a.state
         if os.path.exists(a.state):
@@ -1482,7 +1503,7 @@ def main():
                       (len(r["ids"]), ", errors: " + "; ".join(r["errors"]) if r["errors"] else ""), flush=True)
             except (OSError, ValueError, GraphError) as e:
                 print("pulsard: could not restore previous session: %s" % e, flush=True)
-    if not a.dry_run:
+    if not a.dry_run and b.type is boards.PULSAR2:          # saved under the ALSA id of the first card
         subprocess.run(["alsactl", "restore", "Pulsar2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     try:
