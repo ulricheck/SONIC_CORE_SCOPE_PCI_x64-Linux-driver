@@ -6,6 +6,7 @@
   pulsarctl.py status
   pulsarctl.py catalog
   pulsarctl.py load CSineR4.dsp [dsp=2] [name=Sine]
+  pulsarctl.py load M_V_M16E.dsp dsp=2 voices=4
   pulsarctl.py connect src=n9 out=0 dst=n4 in=0
   pulsarctl.py set id=n9 in=0 value=0x05555555
   pulsarctl.py disconnect dst=n4 in=0

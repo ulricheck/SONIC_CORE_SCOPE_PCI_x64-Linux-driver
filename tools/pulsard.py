@@ -13,7 +13,7 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
 
   status                                  board, DSP load and the whole graph (nodes + connections)
   catalog [refresh]                       loadable modules (file, names, pads, cycles, fixed DSP)
-  load file [dsp] [name]                  load a module, returns its node id
+  load file [dsp] [name] [voices]         load a module, returns its node id (voices: polyphonic modules)
   unload id                               disconnect everything touching the node, then unload it
   connect src out dst in                  wire output `out` of src to input `in` of dst
   disconnect dst in                       input back to silence
@@ -68,15 +68,16 @@ POLY_FLAG = 0x00400000            # module flag: voice count set with SetVoices 
 
 
 def cycles(cls):
-    """Sync cycles per sample of a module class (the descriptor word carries flags in its high bits)."""
+    """Sync cycles per sample of a module class (polyphonic modules: without their voices, see mod_cycles)."""
     return cls.syncCycles & 0xFFFF
 
 
 def mod_cycles(mod):
     """Sync cycles of a loaded module: polyphonic modules add (cycles >> 16) per voice (scope_device.voice_cycles)."""
     c = mod.cls.syncCycles
-    if mod.cls.flags & POLY_FLAG:
-        return (c & 0xFFFF) + (c >> 16) * max(1, getattr(mod, "voices", None) or 1)
+    voices = getattr(mod, "voices", None)            # set by set_voices_ops, also on MVC and 16MIX (no POLY_FLAG)
+    if mod.cls.flags & POLY_FLAG or voices:
+        return (c & 0xFFFF) + (c >> 16) * max(1, voices or 1)
     return c & 0xFFFF
 
 
@@ -331,25 +332,32 @@ class Graph:
     def _dsp_cycles(self, d):
         return sum(mod_cycles(m) for m in self.rack.dsp[d].modules)
 
-    def _pick_dsp(self, cls):
+    def _pick_dsp(self, cls, voices=None):
         fixed = (cls.flags >> 17) & 0xF
         if fixed:
             return fixed - 1
         budget = CORE_CLOCK / self.rate * (1 - CYCLE_RESERVE)
+        need = cycles(cls) + (cls.syncCycles >> 16) * (voices or 0)
         best = None
         for d in (2, 3, 4, 5, 1, 0):                # keep DSP0/1 (analog I/O) for last
             cyc = self._dsp_cycles(d)
-            if cyc + cycles(cls) <= budget and (best is None or cyc < best[1]):
+            if cyc + need <= budget and (best is None or cyc < best[1]):
                 best = (d, cyc)
         if best is None:
-            raise GraphError("no DSP has %d free cycles for %s" % (cycles(cls), cls.name))
+            raise GraphError("no DSP has %d free cycles for %s" % (need, cls.name))
         return best[0]
 
-    def load(self, file, dsp=None, name=None):
+    def load(self, file, dsp=None, name=None, voices=None):
+        """`voices`: voice count of a polyphonic atom (MIDI Voice Control, 16MIX, 32ADD ...), limited to what the
+        atom has. Without it the atom keeps its own default, one voice."""
+        if voices is not None:
+            voices = int(voices)
+            if voices < 1:
+                raise GraphError("voices must be 1 or more")
         path = os.path.join(self.dsp_dir, os.path.basename(file))
         cls = pm.ModuleClass(path)
         if dsp is None:
-            dsp = self._pick_dsp(cls)
+            dsp = self._pick_dsp(cls, voices)
         try:
             mod, ops = self.rack.load(path, int(dsp), unlock=self.unlock)
         except Exception as e:
@@ -357,6 +365,16 @@ class Graph:
                 raise GraphError("no licence for %s: %s" % (os.path.basename(path), e))
             raise
         self.execute(ops)
+        if voices is not None:
+            import pulsar_midi as pmid
+            try:
+                ops = pmid.set_voices_ops(self.rack, mod, voices)
+                if not ops:
+                    raise GraphError("%s has no voices to set" % cls.name)
+                self.execute(ops)
+            except Exception:
+                self.execute(self._unload_mod(mod))
+                raise
         return self.add_node("module", name or cls.long or cls.short, mod)
 
     # ---- wiring through endpoints: a device port maps to inner module pads (or passes another port through)
@@ -1224,7 +1242,8 @@ class Graph:
 
     # ---- projects
     def export_project(self):
-        mods = [{"id": n.id, "file": n.mod.cls.name, "dsp": n.dsp, "title": n.title}
+        mods = [dict({"id": n.id, "file": n.mod.cls.name, "dsp": n.dsp, "title": n.title},
+                     **({"voices": n.mod.voices} if getattr(n.mod, "voices", None) else {}))
                 for n in self.nodes.values() if n.kind == "module" and not n.fixed and n.parent is None]
         mods += [dict({"id": n.id, "device": n.dev["file"], "title": n.title, "params": n.dev["params"],
                        # dynamic / multi-DSP devices are placed again when they are rebuilt
@@ -1262,7 +1281,7 @@ class Graph:
                     ids[m["id"]] = self.load_device(m["device"], m.get("dsp"), m.get("title"), m.get("params"),
                                                     m.get("structure"))
                 else:
-                    ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"))
+                    ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"), m.get("voices"))
             except Exception as e:                           # keep going: report what could not be restored
                 errors.append("module %s (%s): %s" % (m.get("title"), m.get("file") or m.get("device"), e))
         mapped = lambda nid: ids.get(nid, nid)
@@ -1331,7 +1350,7 @@ class Handler(socketserver.StreamRequestHandler):
                     elif cmd == "catalog":
                         res = {"modules": g.catalog(bool(req.get("refresh")))}
                     elif cmd == "load":
-                        res = {"id": g.load(req["file"], req.get("dsp"), req.get("name"))}
+                        res = {"id": g.load(req["file"], req.get("dsp"), req.get("name"), req.get("voices"))}
                     elif cmd == "unload":
                         g.unload(req["id"])
                         res = {}
