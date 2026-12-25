@@ -34,6 +34,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pulsar_boards as boards  # noqa: E402
 import sc_decode  # noqa: E402
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -368,8 +369,9 @@ class _LibEntry:
 # ============================================================================ per-DSP linker / chain state
 
 class PlutoDsp:
-    def __init__(self, os_path, dspno, dsp_dir=None):
+    def __init__(self, os_path, dspno, dsp_dir=None, last=5):
         self.dspno = dspno
+        self.last = last                      # number of the last DSP on the board
         self.os_path = os_path
         self.os, _ = sc_decode.load(os_path)
         self.syms = {s.name: s.value for s in self.os.symbols if s.scnum > 0}
@@ -720,7 +722,7 @@ class PlutoDsp:
     def tcb_base_limit(self):
         # The last DSP's block can grow into the unused comm area up to the PC window (0xC300) without
         # moving a neighbour: room for the many capture slots of SCOPE reverbs (docs/pc_delay.md §6) [L].
-        if self.dspno == 5:
+        if self.dspno == self.last:
             return SYNCPC_LIMIT
         return COMM_BASE + TCB_SPAN * (self.dspno + 1)
 
@@ -742,10 +744,12 @@ class PlutoDsp:
 # ============================================================================ board-level helpers
 
 class Rack:
-    """All six DSPs of one Pulsar2 board."""
+    """All DSPs of one board."""
 
-    def __init__(self, dsp_dir=DEFAULT_DSP_DIR, ndsp=6):
-        self.dsp = [PlutoDsp(os.path.join(dsp_dir, "puls2os%d.21k" % d), d, dsp_dir) for d in range(ndsp)]
+    def __init__(self, dsp_dir=DEFAULT_DSP_DIR, board=boards.PULSAR2):
+        self.board = board
+        self.dsp = [PlutoDsp(board.os_image(dsp_dir, d), d, dsp_dir, board.num_dsp - 1)
+                    for d in range(board.num_dsp)]
 
     def load(self, path, dsp, **kw):
         return self.dsp[dsp].load(path, **kw)
