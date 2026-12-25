@@ -41,6 +41,7 @@ Sito del progetto: **https://pulsar.faghy.it/it**
 | Dispositivi "Effect Package" con licenza: sbloccati dalla scheda con il **tuo** file di licenza SCOPE (`sudo pulsar-import-dsp --license TUOSERIALE.v5`) | **funzionante**: 107 dispositivi con licenza |
 | Preset di fabbrica (`.pre`): menu dei preset nel pannello del dispositivo, `pulsarctl load_preset` | **funzionante** |
 | MIDI dal PC (client ALSA sequencer "Pulsar2 MIDI") + synth di prova polifonico (4 voci) | **funzionante**: note e accordi intonati |
+| Numero di voci per singoli moduli polifonici (`pulsarctl load M_V_M16E.dsp voices=4`), salvato nei progetti | provato nella simulazione |
 | Synth di fabbrica (array di voci), porte ADAT/S/PDIF/MIDI | da fare |
 
 ## Architettura

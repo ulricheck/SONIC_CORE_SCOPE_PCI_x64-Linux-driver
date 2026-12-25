@@ -42,6 +42,7 @@ Project site: **https://pulsar.faghy.it**
 | Licensed "Effect Package" devices: unlocked by the card with **your own** SCOPE licence key file (`sudo pulsar-import-dsp --license YOURSERIAL.v5`) | **working**: 107 devices with a licence |
 | Factory presets (`.pre`): preset menu in the device panel, `pulsarctl load_preset` | **working** |
 | PC MIDI in (ALSA sequencer client "Pulsar2 MIDI") + polyphonic test synth (4 voices) | **working**: notes and chords in tune |
+| Voice count for single polyphonic modules (`pulsarctl load M_V_M16E.dsp voices=4`), saved with projects | tested in the simulation |
 | Factory synths (voice arrays), ADAT/S/PDIF/MIDI ports | to do |
 
 ## Architecture
