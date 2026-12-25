@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QDockWid
                                QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QSlider,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QGridLayout)
 
+import pulsar_boards
 import pulsar_values
 import scope_device
 from pulsar_widgets import Fader, Knob, Meter, Piano
@@ -826,15 +827,16 @@ class KnobPanel(QDialog):
 # --------------------------------------------------------------------------- main window
 
 class MidiOut:
-    """ALSA sequencer output of the on-screen keyboard, connected to pulsard's "Pulsar2 MIDI" client."""
+    """ALSA sequencer output of the on-screen keyboard, connected to the MIDI client of the card's pulsard."""
 
-    def __init__(self):
+    def __init__(self, client_name):
+        self.client_name = client_name
         self.tx, self.error = None, None
 
     @staticmethod
-    def find_client(name="Pulsar2 MIDI"):
+    def find_client(name="Pulsar2 MIDI", clients="/proc/asound/seq/clients"):
         try:
-            with open("/proc/asound/seq/clients") as f:
+            with open(clients) as f:
                 for line in f:
                     m = re.match(r'Client\s+(\d+)\s*:\s*"(.*)"', line)
                     if m and m.group(2) == name:
@@ -847,9 +849,10 @@ class MidiOut:
         try:
             if self.tx is None:
                 import pulsar_midi
-                cl = self.find_client()
+                name = self.client_name()
+                cl = self.find_client(name)
                 if cl is None:
-                    raise RuntimeError("MIDI client 'Pulsar2 MIDI' not found (is pulsard running with MIDI?)")
+                    raise RuntimeError("MIDI client '%s' not found (is pulsard running with MIDI?)" % name)
                 tx = pulsar_midi.SeqSender("Pulsar Scope keyboard")
                 tx.connect_to(cl, 0)
                 self.tx = tx
@@ -865,7 +868,7 @@ class KeyboardBar(QWidget):
 
     def __init__(self, win):
         super().__init__()
-        self.win, self.midi, self.channel = win, MidiOut(), 0
+        self.win, self.midi, self.channel = win, MidiOut(win.midi_client), 0
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 2, 4, 4)
         row = QHBoxLayout()
@@ -954,14 +957,6 @@ class Window(QMainWindow):
         self.rate_label = QLabel()
         self.statusBar().addWidget(self.rate_label)
         self.dsp_bars = []
-        for d in range(6):
-            b = QProgressBar()
-            b.setFormat("DSP%d  %%p%%" % d)
-            b.setMinimumWidth(96)
-            b.setMaximumWidth(130)
-            b.setTextVisible(True)
-            self.statusBar().addPermanentWidget(b)
-            self.dsp_bars.append(b)
 
         a = QAction("Refresh", self)
         a.setShortcut(QKeySequence.Refresh)
@@ -1021,15 +1016,36 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "Pulsar Scope", str(e))
             return None
 
+    def board(self):
+        """Name of the card type; daemons before the board table do not send one."""
+        return (self.status or {}).get("board", pulsar_boards.PULSAR2.name)
+
+    def midi_client(self):
+        return self.board().capitalize() + " MIDI"
+
+    def add_dsp_bars(self, count):
+        for d in range(len(self.dsp_bars), count):
+            b = QProgressBar()
+            b.setFormat(("DSP%d  %%p%%" if count <= 6 else "%d: %%p%%") % d)
+            b.setMinimumWidth(96 if count <= 6 else 52)
+            b.setMaximumWidth(130 if count <= 6 else 72)
+            b.setTextVisible(True)
+            self.statusBar().addPermanentWidget(b)
+            self.dsp_bars.append(b)
+
     def refresh(self):
         try:
             st = request({"cmd": "status"})
         except DaemonError as e:
             self.rate_label.setText(str(e))
             return
+        new_card = self.status is None
         self.status = st
+        if new_card:
+            self.update_title()
         self.values = {(v["id"], v["in"]): v["value"] for v in st["values"]}
         self.rate_label.setText("  %d Hz  " % st["rate"])
+        self.add_dsp_bars(len(st["dsps"]))
         for d in st["dsps"]:
             b = self.dsp_bars[d["dsp"]]
             b.setMaximum(max(1, d["budget"]))
@@ -1334,7 +1350,8 @@ class Window(QMainWindow):
 
     def update_title(self):
         name = os.path.basename(self.project_path) if self.project_path else "untitled"
-        self.setWindowTitle("%s%s - Pulsar Scope" % ("*" if self.dirty else "", name))
+        self.setWindowTitle("%s%s - Pulsar Scope - %s" % (
+            "*" if self.dirty else "", name, pulsar_boards.TYPES.get(self.board(), pulsar_boards.PULSAR2).title))
 
     def mark_dirty(self):
         self.dirty = True
