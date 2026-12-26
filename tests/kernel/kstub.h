@@ -59,6 +59,8 @@ static inline void list_del(struct list_head *n) { n->prev->next = n->next; n->n
 static inline u32 readl(const void *p) { return *(const volatile u32 *)p; }
 static inline void writel(u32 v, void *p) { *(volatile u32 *)p = v; }
 #define memset_io memset
+#define u64_to_user_ptr(x) ((void *)(uintptr_t)(x))
+static inline unsigned long copy_to_user(void *to, const void *from, unsigned long n) { if (!to) return n; memcpy(to, from, n); return 0; }
 static inline void *low_memory(size_t n)      /* below 2 GB and aligned to 128 KB, as the card needs */
 {
 	static char *pool, *at;

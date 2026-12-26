@@ -34,11 +34,15 @@ The rack is autosaved to /var/lib/snd-pulsar/current-project.json after every ch
 Outputs are numbered async outputs first, then sync outputs (as the DSP module itself numbers them).
 Nodes "bridge_play" and "bridge_rec" are 16 channels each way of a second PCM device, for programs that work with
 the graph. An output can feed one channel only.
+Node "trace" has 16 inputs for a scope. What is wired there the card writes into rings of 743 ms (44.1 kHz) by itself:
+  trace in [since]                        samples of these inputs since a position: {from, to, data: [base64 of
+                                          little endian 32-bit samples, null when nothing is wired]}. Go on with `to`
 Node "pc_play" is the audio coming from the PC (ALSA playback, 2 sync outputs); "pc_rec" is the audio going
 to the PC (ALSA capture, fixed to the analog inputs for now).
 """
 
 import argparse
+import base64
 import errno
 import grp
 import json
@@ -171,7 +175,7 @@ class Node:
             return self.pcd.inputs()
         if self.kind in ("pc_play", "bridge_play"):
             return []
-        if self.kind == "bridge_rec":
+        if self.kind in ("bridge_rec", "trace"):
             return self._channels()
         if self.kind == "pc_rec":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
@@ -185,7 +189,7 @@ class Node:
             return self.pcd.outputs()
         if self.kind == "pc_play":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
-        if self.kind in ("pc_rec", "bridge_rec"):
+        if self.kind in ("pc_rec", "bridge_rec", "trace"):
             return []
         if self.kind == "bridge_play":
             return self._channels()
@@ -235,6 +239,7 @@ class Graph:
         self.devices_dir = None
         self.midi_dsp = None
         self.midi_fifo = None      # pulsar_midi.MidiFanOut
+        self.midi_sockets = None
         self._midi_readers = {}    # (module, input) -> DSP of the local copy of PC MIDI In that it reads
         self.lic = None            # pulsar_license.License (user's own key file), None = no licence
         self.unlock = None         # PlutoDsp.load unlock hook (uC computes the magic word, docs/presets_license.md)
@@ -260,6 +265,8 @@ class Graph:
             self.wires[("pc_rec", ch)] = (ani, ch)
         self.default_wires = dict(self.wires)
         self.pc_rec_slots = set(h["cap_slots"])               # of the stereo device
+        self.bridge_cap = []                 # capture slots of the bridge channels
+        self.trace_rings = {}                # input of node "trace" -> (capture slot, kernel handle)
         self.gui = {}                                        # opaque GUI data (layout), kept in projects
         self.state_file = None                               # autosave target (set by main)
         self.host_words = pdl.HostWords()                    # BAR dwords for DSP async -> host delay times
@@ -334,7 +341,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"midi_any_dsp": self.midi_fifo is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
+        return {"midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -453,7 +460,7 @@ class Graph:
 
     def _dst_eps(self, dst, inp):
         n = self.node(dst)
-        if n.kind in ("module", "pc_delay", "bridge_rec"):
+        if n.kind in ("module", "pc_delay", "bridge_rec", "trace"):
             if inp >= len(n.inputs()):
                 raise GraphError("%s has no input %d" % (dst, inp))
             return [(dst, inp)]
@@ -473,6 +480,9 @@ class Graph:
             return
         if dn.kind == "bridge_rec":
             self._link_bridge(ep, i)
+            return
+        if dn.kind == "trace":
+            self._link_trace(ep, i)
             return
         if ep is None:
             ops = self.rack.disconnect(dn.mod, i)
@@ -519,18 +529,72 @@ class Graph:
         self.add_node("bridge_rec", "Bridge Record", fixed=True, nid="bridge_rec")
         return True
 
+    def _capture_slot(self, ep):
+        """The slot of a DSP output that the card's bus master can take to the PC."""
+        src = self.nodes[ep[0]]
+        if src.kind != "module" or ep[1] < src.mod.cls.numAsyncOut:
+            raise GraphError("%s output %d cannot go to the PC: no audio output of a module" % ep)
+        addr, ops = self.rack.share_sync_output(src.mod, ep[1] - src.mod.cls.numAsyncOut)
+        self.execute(ops)
+        return (addr - 0xC000) // 2
+
+    # ---- traces: an output wired to node "trace" is written into a ring in the PC's memory, for a scope (DELAY_READ)
+    def start_traces(self):
+        """False when the driver cannot record."""
+        try:
+            end = pdl.record_read(self.b.bar, 0, 0, 0)[0]
+        except pdl.DelayError as e:
+            print("pulsard: no signal traces: %s" % e, flush=True)
+            return False
+        self.trace_clock = (pdl.RECORD_LEN + end, time.monotonic())
+        self.add_node("trace", "Signal Traces", fixed=True, nid="trace")
+        return True
+
+    def _link_trace(self, ep, ch):
+        slot = None if ep is None else self._capture_slot(ep)
+        old = self.trace_rings.get(ch)
+        if old and old[0] == slot:
+            return
+        if slot is not None and (slot in self.bridge_cap or slot in self.pc_rec_slots):
+            raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
+        try:
+            if slot is not None:                          # inputs with the same source share its ring
+                ring = next((r for r in self.trace_rings.values() if r[0] == slot), None)
+                self.trace_rings[ch] = ring or (slot, pdl.record_alloc(self.b.bar, slot))
+            else:
+                self.trace_rings.pop(ch, None)
+            if old and old not in self.trace_rings.values():
+                pdl.delay_free(self.b.bar, old[1])
+        except pdl.DelayError as e:
+            raise GraphError(str(e))
+
+    def trace(self, channels, since=None):
+        """What the given inputs of node "trace" recorded from position `since` on, at most pdl.RECORD_MAX samples.
+        Positions count samples since the daemon started. All channels are of the same moments."""
+        if "trace" not in self.nodes:
+            raise GraphError("the driver cannot record signals")
+        end = pdl.record_read(self.b.bar, 0, 0, 0)[0]
+        total, then = self.trace_clock
+        now = time.monotonic()
+        guess = total + (now - then) * self.rate          # the card's counter has 15 bits, the clock tells how often it went round
+        at = end + round((guess - end) / pdl.RECORD_LEN) * pdl.RECORD_LEN
+        if at < total:
+            at += pdl.RECORD_LEN
+        self.trace_clock = (at, now)
+        start = at if since is None else min(at, max(int(since), at - pdl.RECORD_MAX))
+        data = []
+        for ch in channels:
+            ring = self.trace_rings.get(int(ch))
+            raw = None if ring is None else pdl.record_read(self.b.bar, ring[1], start % pdl.RECORD_LEN, at - start)[1]
+            data.append(None if raw is None else base64.b64encode(raw).decode())
+        return {"from": start, "to": at, "data": data}
+
     def _link_bridge(self, ep, ch):
         slot = 0
         if ep is not None:
-            src = self.nodes[ep[0]]
-            if src.kind != "module" or ep[1] < src.mod.cls.numAsyncOut:
-                raise GraphError("%s output %d cannot go to the PC: no audio output of a module" % ep)
-            j = ep[1] - src.mod.cls.numAsyncOut
-            addr, ops = self.rack.share_sync_output(src.mod, j)
-            self.execute(ops)
-            slot = (addr - 0xC000) // 2
+            slot = self._capture_slot(ep)
             taken = [k for k, s in enumerate(self.bridge_cap) if s == slot and k != ch]
-            if taken or slot in self.pc_rec_slots:
+            if taken or slot in self.pc_rec_slots or slot in [s for s, _ in self.trace_rings.values()]:
                 raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
         want = list(self.bridge_cap)
         want[ch] = slot
@@ -547,7 +611,7 @@ class Graph:
                     self._link(ep, dn, ii)
 
     def connect(self, src, out, dst, inp):
-        if self.node(dst).kind not in ("module", "device", "bridge_rec"):
+        if self.node(dst).kind not in ("module", "device", "bridge_rec", "trace"):
             raise GraphError("%s has no wirable inputs" % dst)
         targets = self._dst_eps(dst, inp)
         ep = self._src_ep(src, out)
@@ -571,7 +635,7 @@ class Graph:
             try:
                 self._link(ep, dn, i)
             except Exception:
-                if self.nodes[dst].kind == "bridge_rec":     # still carries what it did
+                if self.nodes[dst].kind in ("bridge_rec", "trace"):     # still carries what it did
                     self.wires.pop((dst, inp))
                     if prev is not None:
                         self.wires[(dst, inp)] = prev
@@ -586,7 +650,7 @@ class Graph:
 
     def disconnect(self, dst, inp):
         dn = self.node(dst)
-        if dn.kind not in ("module", "device", "bridge_rec"):
+        if dn.kind not in ("module", "device", "bridge_rec", "trace"):
             raise GraphError("%s inputs cannot be changed" % dst)
         for t, i in self._dst_eps(dst, inp):
             self._link(None, t, i)
@@ -692,6 +756,32 @@ class Graph:
         threading.Thread(target=self.midi_bridge.serve, daemon=True, name="midi").start()
         print("pulsard: ALSA MIDI client '%s' ready (PC MIDI In on DSP%d)" % (name, dsp), flush=True)
         return nid
+
+    def start_midi_sockets(self, client=True):
+        """MIDI IN and OUT of the card's plate as an ALSA port. The modules are no nodes: nobody can take them apart."""
+        plate = self.b.plate_id
+        if plate not in boards.P_PLATES and not (self.b.dry_run and plate not in boards.PLATES):   # a simulated card names none
+            return False
+        import pulsar_midi as pmid
+        try:
+            mods, ops, ring, fifo = pmid.midi_socket_ops(self.rack, self.dsp_dir)
+        except (pm.LinkError, OSError) as e:
+            print("pulsard: no MIDI sockets: %s" % e, flush=True)
+            return False
+        self.execute(ops)
+        reader = pmid.SocketReader(self.b, ring, self.lock)
+        writer = pmid.SocketWriter(pmid.ScopeMidiFifo(self.b, fifo, lock=self.lock))
+        self.midi_sockets = {"modules": mods, "reader": reader, "writer": writer}
+        if client:
+            name = card_names(self.b.type)[2] + " Socket"
+            try:
+                bridge = self.midi_sockets["bridge"] = pmid.SocketBridge(reader, writer, name)
+            except Exception as e:
+                print("pulsard: no ALSA port for the MIDI sockets: %s" % e, flush=True)
+                return True
+            threading.Thread(target=bridge.serve, daemon=True, name="midi-sockets").start()
+            print("pulsard: ALSA MIDI client '%s' ready (MIDI IN and OUT of the card)" % name, flush=True)
+        return True
 
     # built-in instruments made of unprotected SCOPE modules (factory synths carry copy-protection atoms)
     BUILTINS = {"builtin:test_synth": "Pulsar Test Synth"}
@@ -1561,6 +1651,8 @@ class Handler(socketserver.StreamRequestHandler):
                         res = {"meters": g.meters(req["id"])}
                     elif cmd == "peek":
                         res = {"words": g.peek(req)}
+                    elif cmd == "trace":
+                        res = g.trace(req["in"], req.get("since"))
                     elif cmd == "clock":
                         res = g.clock(req["source"])
                     elif cmd == "presets":
@@ -1667,6 +1759,8 @@ def main():
         print("pulsard: licence not loaded: %s" % e, flush=True)
     if graph.start_bridge():
         print("pulsard: %d bridge channels each way (PCM device 1)" % len(pl.BRIDGE_PLAY_SLOTS), flush=True)
+    if graph.start_traces():
+        print("pulsard: signal traces", flush=True)
     if not a.no_midi:
         try:
             graph.midi_dsp = 2
@@ -1674,6 +1768,7 @@ def main():
         except Exception as e:
             graph.midi_dsp = None
             print("pulsard: MIDI input disabled: %s" % e, flush=True)
+        graph.start_midi_sockets()
     for cand in (a.devices_dir, "/var/lib/snd-pulsar/devices",
                  os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(a.dsp_dir))), "Devices")):
         if cand and os.path.isdir(cand):

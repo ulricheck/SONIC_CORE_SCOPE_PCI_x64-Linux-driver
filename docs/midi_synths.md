@@ -180,8 +180,18 @@ These modules are all ordinary async modules with MIDI pads:
 
 Both link offline with `pulsar_modules` on DSP0. No host and no µC (DSP5) are involved [L].
 
-To use the hardware MIDI port on Linux, load P2MID_IN on DSP0 and connect its output (async out 0) to a synth's
-MIDI input. Cross-DSP async export already works. No host code is needed.
+**On Linux** pulsard offers the sockets as an ALSA client of their own, "Pulsar2 MIDI Socket" / "Scope MIDI Socket", one
+port for both directions (`midi_socket_ops`, `SocketBridge` in `pulsar_midi.py`). All four modules sit on DSP0:
+
+- IN: P2MID_IN -> MIDI_Monitor_128. That module keeps the last 128 messages: `MIDIbufIn` is the place of the next one,
+  0..127, `MIDIbuf` the ring; input 2 lets realtime messages through, input 1 active sensing. Measured on a card: 300
+  messages in a row, none lost. pulsard reads the ring every 3 ms, only while a program listens.
+- OUT: SNC2MIDI (FIFO of the PC) -> P2_MOU, not faster than 3125 bytes a second.
+
+Measured with a cable between two cards, the modules fed over the control socket: notes, bend, clock, SysEx of 302 bytes
+and 1000 controllers without a gap, all bytes right both ways; one note 5 ms from program to program.
+
+For notes without the PC, P2MID_IN's output (async out 0) can be wired to a synth's MIDI input on DSP0.
 
 ---------------------------------------------------------------------------------------------------
 ## 3. How a SCOPE synth is organised
