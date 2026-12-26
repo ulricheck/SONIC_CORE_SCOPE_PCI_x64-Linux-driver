@@ -223,6 +223,10 @@ struct pulsar_delay_alloc {            /* PULSAR_IOCTL_DELAY_ALLOC  _IOWR('P', 0
  *   P_DELAY  samples (clamped like scScope.sys), P_SOURCE BAR dword 0x800..0x1fff fed by a DSP (0 = host),
  *   P_GAIN / P_NTAPS for ER. */
 ```
+* Kind 5, `PULSAR_DELAY_GLIDE`, is not a SCOPE atom: a long line for modular patches whose time is a signal, read from a second
+  capture slot (`time_slot`, first of the reserved words; full scale = 2^20 samples). It glides to a new time,
+  1 - 4^(-difference / 10000) samples each sample, interpolated while it moves. `ntaps` 0 only asks whether the module has it.
+  pulsard offers eight of them as the nodes `delay_in` (sound at input 2k, time at 2k + 1) and `delay_out` (output k).
 * Rings: `dma_alloc_coherent` 16 KB / 128 KB (naturally aligned, < 4 GB with the 32-bit mask, IOVA under the
   IOMMU); 256k/ER also a 16 KB output ring and a `vzalloc` line (1 MB / 256 KB).
 * Table: entries go to both banks (as the PCM fast path). `table_extent()` moves the terminator to
