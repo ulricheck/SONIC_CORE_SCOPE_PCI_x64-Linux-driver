@@ -136,6 +136,10 @@ static void glide(void)
 	/* from the shortest to the longest */
 	glide_run(0x62, 0x63, 0x1b3, 1, 120000, &lo, &hi);
 	CHECK(glide_run(0x62, 0x63, 0x1b3, 1, 9, &lo, &hi) == least);
+	/* below it goes on unheard: 0.25 s in the time of 1000 samples, back it takes as long to appear */
+	glide_run(0x62, 0x63, 0x1b3, 1000, 120000, &lo, &hi);
+	for (i = 0, d = least; d == least && i < 60000; i++) d = glide_run(0x62, 0x63, 0x1b3, 2500, 1, &lo, &hi);
+	CHECK(i > 9000 && i < 15000);                                            /* 7200 * ln(1500 / 322) and two blocks */
 	CHECK(count < 3900000);                                                  /* the ramp still fits */
 	pulsar_delay_free(chip, a.handle);
 	CHECK(header_count() == before);

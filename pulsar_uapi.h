@@ -112,7 +112,8 @@ struct pulsar_bridge_route {
  * GLIDE is a long line for modular patches, not a SCOPE atom. A second DSP output says the time: full scale is
  * 2^20 samples, 0 and less keep the last time. A new time is approached by reading faster or slower, never by a jump:
  * 1 - 4^-(distance / 10000 samples) samples a sample, at most 3/4 longer and 3 shorter. Between samples it is
- * interpolated, at rest it reads whole samples. Times from 2 * block + 130 samples to PULSAR_GLIDE_MAX.
+ * interpolated, at rest it reads whole samples. Times from 2 * block + 130 samples to PULSAR_GLIDE_MAX; a shorter one
+ * sounds as the shortest, but the way there and back goes on, for a patch that takes over with a line of its own.
  * With ntaps 0 DELAY_ALLOC allocates nothing and returns 0: this driver has the kind. Older ones give EINVAL.
  */
 #define PULSAR_GLIDE_MAX       (0x100000 - 0x401)

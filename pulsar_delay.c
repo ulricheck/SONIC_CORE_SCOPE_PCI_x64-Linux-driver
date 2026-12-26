@@ -642,11 +642,11 @@ static void service_glide(struct pulsar_card *chip, struct pulsar_delay *d, u32 
 	copy_from_ring(d->ring, d->ring_len - 1, prev, d->line, d->line_len, &d->line_w, blk);
 	for (i = 0; i < blk; i++) {
 		s32 t = (s32)READ_ONCE(d->time[(prev + i) & (PULSAR_RING_FRAMES - 1)]), a, b;
-		s64 gap;
+		s64 gap, at;
 		u32 r;
 
 		if (t > 0) {
-			d->want = clamp_t(s32, (s32)(((s64)t + 1024) >> 11), thr, PULSAR_GLIDE_MAX);
+			d->want = clamp_t(s32, (s32)(((s64)t + 1024) >> 11), 1, PULSAR_GLIDE_MAX);
 			if (!d->at)
 				d->at = (s64)d->want << 32;
 		}
@@ -657,13 +657,12 @@ static void service_glide(struct pulsar_card *chip, struct pulsar_delay *d, u32 
 			d->at += gap;                   /* there, less than 1/64 sample beside it */
 		else
 			d->at += glide_by(gap);
-		if (d->at < (s64)thr << 32)
-			d->at = (s64)thr << 32;         /* the newest sample there is */
-		r = w0 + i + thr - (u32)(d->at >> 32);
+		at = max_t(s64, d->at, (s64)thr << 32); /* the newest sample there is. It glides on below, unheard */
+		r = w0 + i + thr - (u32)(at >> 32);
 		a = d->line[r & mask];
 		b = d->line[(r - 1) & mask];
 		WRITE_ONCE(d->out[(next + i) & (PULSAR_RING_FRAMES - 1)],
-			   (u32)(a + (s32)((((s64)b - a) * (u32)((u64)(u32)d->at >> 1)) >> 31)));
+			   (u32)(a + (s32)((((s64)b - a) * ((u32)at >> 1)) >> 31)));
 	}
 }
 
