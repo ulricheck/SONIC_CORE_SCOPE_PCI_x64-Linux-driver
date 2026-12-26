@@ -79,7 +79,8 @@ static inline void *dma_alloc_coherent(struct device *d, size_t n, dma_addr_t *a
 #define kfree free
 #define vzalloc(n) calloc(1, n)
 #define vfree free
-#define msleep(n) ((void)(n))
+static void (*stub_sleep)(int ms);                /* a test may let the card run meanwhile */
+#define msleep(n) do { if (stub_sleep) stub_sleep(n); } while (0)
 #define synchronize_irq(n) ((void)(n))
 #define dev_err(d, ...) ((void)(d), printf(__VA_ARGS__))
 struct pci_dev { struct device dev; };

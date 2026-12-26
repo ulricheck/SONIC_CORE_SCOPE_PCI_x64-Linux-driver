@@ -2,6 +2,7 @@
 /* The PCM code of the driver against a card made of memory:  sh tests/kernel/run.sh */
 #include "../../pulsar_delay.c"
 #include "../../pulsar_pcm.c"
+#include <math.h>
 
 static int failures;
 #define CHECK(x) do { if (!(x)) { failures++; printf("%s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
@@ -75,6 +76,78 @@ static struct pulsar_bridge_route bridge16(void)
 	return r;
 }
 static unsigned int header_count(void) { u32 w = readl(chip->iobase + PULSAR_SLOT_A(0)); return (w >> 25 & 0x1f) | (w >> 17 & 0xe0); }
+
+/* The gliding line. A ramp goes in, so what comes out says from when it is. The engine here has no round trip of its own. */
+static double heard(u32 out) { return (double)(count - 1) - (s32)out / 512. + DLY_LAT; }
+static double glide_run(u32 in, u32 time, u32 tap, double samples_late, long n, double *lo, double *hi)
+{
+	double last = heard(dsp_in[tap]), now = last;
+
+	*lo = 1e9; *hi = -1e9;
+	while (n--) {
+		dsp_out[in] = count * 512; dsp_out[time] = (u32)(samples_late * 2048);
+		sample();
+		now = heard(dsp_in[tap]);
+		*lo = min(*lo, now - last); *hi = max(*hi, now - last); last = now;
+	}
+	return now;
+}
+static void run_on(int ms) { while (ms-- > 0) samples(44); }
+static void glide(void)
+{
+	struct pulsar_delay_alloc a = {.kind = PULSAR_DELAY_GLIDE, .write_slot = 0x62, .time_slot = 0x63, .ntaps = 1, .tap_slot = {0x1b3}}, b;
+	const double least = 2 * 1024 + 130, most = PULSAR_GLIDE_MAX;
+	double lo, hi, d, want, was;
+	unsigned int before = header_count();
+	int i;
+
+	stub_sleep = run_on;
+	b = a; b.ntaps = 0; CHECK(!pulsar_delay_alloc(chip, &b) && !b.handle && header_count() == before);   /* only asks */
+	b = a; b.time_slot = 0x62; CHECK(pulsar_delay_alloc(chip, &b) == -EINVAL);
+	b = a; b.time_slot = 0; CHECK(pulsar_delay_alloc(chip, &b) == -EINVAL);
+	b = a; b.time_slot = 0x52; CHECK(pulsar_delay_alloc(chip, &b) == -EBUSY);                             /* the stereo device has it */
+	b = a; b.ntaps = 2; CHECK(pulsar_delay_alloc(chip, &b) == -EINVAL);
+	CHECK(!pulsar_delay_alloc(chip, &a) && a.tap_slot[0] == 0x1b3);
+	b = a; b.write_slot = 0x64; b.time_slot = 0x63; b.tap_slot[0] = 0; CHECK(pulsar_delay_alloc(chip, &b) == -EBUSY);
+	{ struct pulsar_bridge_route t = bridge16(); t.cap_slot[1] = 0x63; CHECK(pulsar_pcm_set_bridge(chip, &t) == -EBUSY); }
+
+	/* the first time is there at once, to the sample */
+	glide_run(0x62, 0x63, 0x1b3, 5000, 20000, &lo, &hi);
+	CHECK(glide_run(0x62, 0x63, 0x1b3, 5000, 5000, &lo, &hi) == 5000 && lo == 0 && hi == 0);
+	/* another one is reached as in Rack: 1 - 4^-(distance / 10000) samples a sample */
+	for (i = 0; i < 6; i++) {
+		static const double to[] = {5425.7, 11077, 69894, 4410, 200000, 3000};
+		long n = 0;
+
+		for (d = was = glide_run(0x62, 0x63, 0x1b3, to[i], 1, &lo, &hi); n < 3000 && d == was; n++) d = glide_run(0x62, 0x63, 0x1b3, to[i], 1, &lo, &hi);
+		CHECK(n > 0 && n <= 3 * 1024);
+		for (n = 0, want = was; n < 400000; n++) {
+			double x = (floor(to[i] + .5) - want) / 10000;
+
+			x = x > 1 ? 1 : x < -1 ? -1 : x;
+			want += 1 - pow(4, -x);
+			d = glide_run(0x62, 0x63, 0x1b3, to[i], 1, &lo, &hi);
+			if (fabs(d - want) > 4 || hi > .7501 || lo < -3.001) break;
+		}
+		if (n < 400000) printf("to %.1f, after %ld samples: %.2f instead of %.2f, steps %.3f..%.3f\n", to[i], n, d, want, lo, hi);
+		CHECK(n == 400000);
+		CHECK(d == floor(to[i] + .5));                                       /* whole samples in the end: nothing is lost */
+	}
+	/* from the shortest to the longest */
+	glide_run(0x62, 0x63, 0x1b3, 1, 120000, &lo, &hi);
+	CHECK(glide_run(0x62, 0x63, 0x1b3, 1, 9, &lo, &hi) == least);
+	CHECK(count < 3900000);                                                  /* the ramp still fits */
+	pulsar_delay_free(chip, a.handle);
+	CHECK(header_count() == before);
+	for (i = 0; i < 300; i++) { sample(); if (dsp_in[0x1b3]) break; }
+	CHECK(i == 300);                                                         /* no last sound that repeats for ever */
+	count = 0; writel(0, chip->iobase + PULSAR_REG_SAMPLE_COUNT);
+	CHECK(!pulsar_delay_alloc(chip, &a));
+	glide_run(0x62, 0x63, 0x1b3, 1048575.9, 1200000, &lo, &hi);
+	d = glide_run(0x62, 0x63, 0x1b3, 1048575.9, 5000, &lo, &hi);
+	CHECK(d == most && lo == 0 && hi == 0);
+	CHECK(!pulsar_delay_free(chip, a.handle));
+}
 
 int main(void)
 {
@@ -220,6 +293,7 @@ int main(void)
 	for (i = 0; i < 128; i++) { sample(); if (dsp_in[0x186]) break; }
 	CHECK(i == 128);
 
+	glide();
 	pulsar_pcm_quiesce(chip);
 	printf("%s\n", failures ? "FAILED" : "driver bridge: ok");
 	return failures > 0;

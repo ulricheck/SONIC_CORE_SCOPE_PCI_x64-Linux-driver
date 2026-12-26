@@ -106,15 +106,26 @@ struct pulsar_bridge_route {
 #define PULSAR_DELAY_256K      2      /* "PC 256k Delay": 1 output, 194..0x3fc00 (host copy beyond 2 blocks) */
 #define PULSAR_DELAY_ER        3      /* "PC Early Reflection": 1 output, 16 taps with gains (host computed) */
 #define PULSAR_DELAY_RECORD    4      /* no output, ntaps 0: the ring is read with DELAY_READ             */
+#define PULSAR_DELAY_GLIDE     5      /* 1 output, the time is a signal (time_slot) and is reached by gliding, see below */
+
+/*
+ * GLIDE is a long line for modular patches, not a SCOPE atom. A second DSP output says the time: full scale is
+ * 2^20 samples, 0 and less keep the last time. A new time is approached by reading faster or slower, never by a jump:
+ * 1 - 4^-(distance / 10000 samples) samples a sample, at most 3/4 longer and 3 shorter. Between samples it is
+ * interpolated, at rest it reads whole samples. Times from 2 * block + 130 samples to PULSAR_GLIDE_MAX.
+ * With ntaps 0 DELAY_ALLOC allocates nothing and returns 0: this driver has the kind. Older ones give EINVAL.
+ */
+#define PULSAR_GLIDE_MAX       (0x100000 - 0x401)
 
 struct pulsar_delay_alloc {
 	__u32 kind;                               /* PULSAR_DELAY_* */
 	__u32 write_slot;                         /* 0x40..0x17f */
-	__u32 ntaps;                              /* playback slots: 4K/32K 1..8, 256K/ER 1, RECORD 0 */
+	__u32 ntaps;                              /* playback slots: 4K/32K 1..8, 256K/ER/GLIDE 1, RECORD 0 */
 	__u16 tap_slot[PULSAR_DELAY_MAX_TAPS];    /* in: 0 = kernel picks; out: slots used (0x180..0x1ff) */
 	__s32 delay[PULSAR_DELAY_MAX_TAPS];       /* initial delays (ER: the 16 reflections) */
 	__u32 handle;                             /* out */
-	__u32 reserved[3];
+	__u32 time_slot;                          /* GLIDE: capture slot of the time, else 0 */
+	__u32 reserved[2];
 };
 
 #define PULSAR_DELAY_P_DELAY   0      /* value = samples; clamped as scScope.sys does */

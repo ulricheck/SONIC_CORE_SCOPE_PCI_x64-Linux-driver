@@ -39,6 +39,8 @@ the graph. An output can feed one channel only.
 Node "trace" has 16 inputs for a scope. What is wired there the card writes into rings of 743 ms (44.1 kHz) by itself:
   trace in [since]                        samples of these inputs since a position: {from, to, data: [base64 of
                                           little endian 32-bit samples, null when nothing is wired]}. Go on with `to`
+Nodes "delay_in" and "delay_out" are eight long delay lines in the PC's memory for modular patches. Line k: sound at input
+2k, its time at input 2k + 1 as a signal (full scale is 2^20 samples), output k. It glides to a new time.
 Node "pc_play" is the audio coming from the PC (ALSA playback, 2 sync outputs); "pc_rec" is the audio going
 to the PC (ALSA capture, fixed to the analog inputs for now).
 """
@@ -175,8 +177,10 @@ class Node:
             return self._ports("in")
         if self.kind == "pc_delay":
             return self.pcd.inputs()
-        if self.kind in ("pc_play", "bridge_play"):
+        if self.kind in ("pc_play", "bridge_play", "delay_out"):
             return []
+        if self.kind == "delay_in":
+            return [{"index": i, "name": "%s%d" % (("In", "Time")[i % 2], i // 2 + 1), "sync": True} for i in range(2 * len(pdl.GLIDE_SLOTS))]
         if self.kind in ("bridge_rec", "trace"):
             return self._channels()
         if self.kind == "pc_rec":
@@ -191,8 +195,10 @@ class Node:
             return self.pcd.outputs()
         if self.kind == "pc_play":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
-        if self.kind in ("pc_rec", "bridge_rec", "trace"):
+        if self.kind in ("pc_rec", "bridge_rec", "trace", "delay_in"):
             return []
+        if self.kind == "delay_out":
+            return [{"index": i, "name": "Out%d" % (i + 1), "sync": True} for i in range(len(pdl.GLIDE_SLOTS))]
         if self.kind == "bridge_play":
             return self._channels()
         outs = [p for p in self.mod.cls.pads if p.kind == "async_out"] + \
@@ -268,6 +274,7 @@ class Graph:
         self.default_wires = dict(self.wires)
         self.pc_rec_slots = set(h["cap_slots"])               # of the stereo device
         self.bridge_cap = []                 # capture slots of the bridge channels
+        self.delay_slots, self.delay_lines = {}, {}      # input of node "delay_in" -> capture slot, line -> kernel handle
         self.trace_rings = {}                # input of node "trace" -> (capture slot, kernel handle)
         self.gui = {}                                        # opaque GUI data (layout), kept in projects
         self.state_file = None                               # autosave target (set by main)
@@ -437,7 +444,7 @@ class Graph:
     def _src_ep(self, src, out, depth=0):
         """Real source (node id, output) of output `out` of node `src`, or None (silence)."""
         n = self.node(src)
-        if n.kind in ("pc_play", "bridge_play", "module", "pc_delay"):
+        if n.kind in ("pc_play", "bridge_play", "delay_out", "module", "pc_delay"):
             if out >= len(n.outputs()):
                 raise GraphError("%s has no output %d" % (src, out))
             return (src, out)
@@ -471,7 +478,7 @@ class Graph:
 
     def _dst_eps(self, dst, inp):
         n = self.node(dst)
-        if n.kind in ("module", "pc_delay", "bridge_rec", "trace"):
+        if n.kind in ("module", "pc_delay", "bridge_rec", "trace", "delay_in"):
             if inp >= len(n.inputs()):
                 raise GraphError("%s has no input %d" % (dst, inp))
             return [(dst, inp)]
@@ -495,6 +502,9 @@ class Graph:
         if dn.kind == "trace":
             self._link_trace(ep, i)
             return
+        if dn.kind == "delay_in":
+            self._link_line(ep, i)
+            return
         if ep is None:
             ops = self.rack.disconnect(dn.mod, i)
         elif self.nodes[ep[0]].kind == "pc_delay":          # tap k -> PC window slot (broadcast)
@@ -503,6 +513,8 @@ class Graph:
             if ep[1] not in (0, 1):
                 raise GraphError("pc_play has outputs 0 and 1")
             ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.PLAY_SLOTS[ep[1]])  # broadcast
+        elif ep[0] == "delay_out":
+            ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pdl.GLIDE_SLOTS[ep[1]])
         elif ep[0] == "bridge_play":
             ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.BRIDGE_PLAY_SLOTS[ep[1]])
         else:
@@ -566,7 +578,7 @@ class Graph:
         old = self.trace_rings.get(ch)
         if old and old[0] == slot:
             return
-        if slot is not None and (slot in self.bridge_cap or slot in self.pc_rec_slots):
+        if slot is not None and (slot in self.bridge_cap or slot in self.pc_rec_slots or slot in self.delay_slots.values()):
             raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
         try:
             if slot is not None:                          # inputs with the same source share its ring
@@ -600,12 +612,46 @@ class Graph:
             data.append(None if raw is None else base64.b64encode(raw).decode())
         return {"from": start, "to": at, "data": data}
 
+    # ---- delay lines in the PC's memory whose time is a signal (pulsar_uapi.h, PULSAR_DELAY_GLIDE)
+    def start_delay_lines(self):
+        """False when the driver has none."""
+        if not pdl.glide_supported(self.b.bar):
+            print("pulsard: no gliding delay lines in this driver", flush=True)
+            return False
+        for slot in pdl.GLIDE_SLOTS:                      # random after power-on, and read before a line exists
+            for k in range(0x80):
+                self.b.bar.wr(pl.SRAM + 0x80 * slot + k, 0)
+        self.add_node("delay_in", "Delay Line Inputs", fixed=True, nid="delay_in")
+        self.add_node("delay_out", "Delay Line Outputs", fixed=True, nid="delay_out")
+        return True
+
+    def _link_line(self, ep, i):
+        slot = None if ep is None else self._capture_slot(ep)
+        if slot == self.delay_slots.get(i):
+            return
+        if slot is not None and (slot in self.bridge_cap or slot in self.pc_rec_slots or slot in self.delay_slots.values()
+                                 or slot in [s for s, _ in self.trace_rings.values()]):
+            raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
+        k, was = i // 2, self.delay_slots.pop(i, None)
+        if slot is not None:
+            self.delay_slots[i] = slot
+        try:
+            if k in self.delay_lines:
+                pdl.delay_free(self.b.bar, self.delay_lines.pop(k), (pdl.GLIDE_SLOTS[k],))
+            if 2 * k in self.delay_slots and 2 * k + 1 in self.delay_slots:
+                self.delay_lines[k] = pdl.glide_alloc(self.b.bar, self.delay_slots[2 * k], self.delay_slots[2 * k + 1], pdl.GLIDE_SLOTS[k])
+        except pdl.DelayError as e:
+            self.delay_slots.pop(i, None)
+            if was is not None:
+                self.delay_slots[i] = was
+            raise GraphError(str(e))
+
     def _link_bridge(self, ep, ch):
         slot = 0
         if ep is not None:
             slot = self._capture_slot(ep)
             taken = [k for k, s in enumerate(self.bridge_cap) if s == slot and k != ch]
-            if taken or slot in self.pc_rec_slots or slot in [s for s, _ in self.trace_rings.values()]:
+            if taken or slot in self.pc_rec_slots or slot in [s for s, _ in self.trace_rings.values()] + list(self.delay_slots.values()):
                 raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
         want = list(self.bridge_cap)
         want[ch] = slot
@@ -622,7 +668,7 @@ class Graph:
                     self._link(ep, dn, ii)
 
     def connect(self, src, out, dst, inp):
-        if self.node(dst).kind not in ("module", "device", "bridge_rec", "trace"):
+        if self.node(dst).kind not in ("module", "device", "bridge_rec", "trace", "delay_in"):
             raise GraphError("%s has no wirable inputs" % dst)
         targets = self._dst_eps(dst, inp)
         ep = self._src_ep(src, out)
@@ -646,7 +692,7 @@ class Graph:
             try:
                 self._link(ep, dn, i)
             except Exception:
-                if self.nodes[dst].kind in ("bridge_rec", "trace"):     # still carries what it did
+                if self.nodes[dst].kind in ("bridge_rec", "trace", "delay_in"):     # still carries what it did
                     self.wires.pop((dst, inp))
                     if prev is not None:
                         self.wires[(dst, inp)] = prev
@@ -661,7 +707,7 @@ class Graph:
 
     def disconnect(self, dst, inp):
         dn = self.node(dst)
-        if dn.kind not in ("module", "device", "bridge_rec", "trace"):
+        if dn.kind not in ("module", "device", "bridge_rec", "trace", "delay_in"):
             raise GraphError("%s inputs cannot be changed" % dst)
         for t, i in self._dst_eps(dst, inp):
             self._link(self._own_source(dn, t, i), t, i)
@@ -1819,6 +1865,8 @@ def main():
         print("pulsard: %d bridge channels each way (PCM device 1)" % len(pl.BRIDGE_PLAY_SLOTS), flush=True)
     if graph.start_traces():
         print("pulsard: signal traces", flush=True)
+    if graph.start_delay_lines():
+        print("pulsard: %d gliding delay lines" % len(pdl.GLIDE_SLOTS), flush=True)
     if not a.no_midi:
         try:
             graph.midi_dsp = 2

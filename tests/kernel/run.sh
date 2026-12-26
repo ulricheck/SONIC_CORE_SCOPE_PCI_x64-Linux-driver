@@ -5,5 +5,5 @@ set -e
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-${CC:-cc} -std=gnu11 -Wall -Wno-unused-function -Wno-sign-compare -fsanitize=address,undefined -g -I. -o "$out/test" test_bridge.c
+${CC:-cc} -std=gnu11 -Wall -Wno-unused-function -Wno-sign-compare -fsanitize=address,undefined -g -I. -o "$out/test" test_bridge.c -lm
 ASAN_OPTIONS=detect_leaks=0 "$out/test"   # the test itself never frees its card

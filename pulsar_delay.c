@@ -19,6 +19,9 @@
  *   PULSAR_DELAY_RECORD (not a SCOPE atom): a 0x8000-word input ring without taps, for a program that wants to
  *       see a signal (pulsar_delay_read). Costs the DSPs nothing beyond the capture slot.
  *
+ *   PULSAR_DELAY_GLIDE (not a SCOPE atom): input ring into a 0x100000-word host line, read at a place that glides to
+ *       the time a second capture ring holds. Copied like the 256k line, never read directly.
+ *
  * Delay values come either from the host (PULSAR_DELAY_P_DELAY) or from a DSP async output that the DSP
  * sends to a BAR SRAM dword (header 0x63E00000 | index); that dword is polled once per block.
  *
@@ -41,6 +44,7 @@
 #define DLY_256K_LINE      0x40000     /* host line of "PC 256k Delay" (desc sub-buffer +0x10) */
 #define DLY_256K_MAX       (DLY_256K_LINE - 0x400)
 #define DLY_ER_LINE        0x10000     /* host line of "PC Early Reflection" */
+#define DLY_GLIDE_LINE     0x100000
 #define SLOT_HDR_MASK      0xc03fffff
 
 struct pulsar_delay_tap {
@@ -67,6 +71,13 @@ struct pulsar_delay {
 	dma_addr_t out_dma;
 	s32 *line;                     /* 256K / ER: host delay line */
 	u32 line_len, line_w;
+
+	u16 time_slot;                 /* GLIDE */
+	u32 *time;                     /* its ring, 0x1000 words */
+	dma_addr_t time_dma;
+	s64 at;                        /* where it reads now, samples back, 32 binary places. 0 = no time yet */
+	s32 want;                      /* samples */
+	bool over;                     /* silent from now on */
 };
 
 static void dslot_write(struct pulsar_card *chip, unsigned int s, u32 e)
@@ -109,7 +120,7 @@ static u32 tap_entry(struct pulsar_card *chip, const struct pulsar_delay *d, uns
 {
 	u32 off;
 
-	if (d->kind == PULSAR_DELAY_ER)
+	if (d->kind == PULSAR_DELAY_ER || d->kind == PULSAR_DELAY_GLIDE)
 		return lower_32_bits(d->out_dma);
 	if (d->kind == PULSAR_DELAY_256K && d->tap[k].delay >= (s32)copy_threshold(chip))
 		return lower_32_bits(d->out_dma);
@@ -127,6 +138,8 @@ static void delay_write_entries(struct pulsar_card *chip, struct pulsar_delay *d
 	unsigned int k;
 
 	dslot_write(chip, d->write_slot, write_entry(d));
+	if (d->time_slot)
+		dslot_write(chip, d->time_slot, lower_32_bits(d->time_dma) | PULSAR_SLOT_CAPTURE);
 	for (k = 0; k < d->ntaps; k++) {
 		d->tap[k].entry = tap_entry(chip, d, k);
 		dslot_write(chip, d->tap[k].slot, d->tap[k].entry);
@@ -140,6 +153,8 @@ static void delay_idle_entries(struct pulsar_card *chip, struct pulsar_delay *d)
 	for (k = 0; k < d->ntaps; k++)
 		dslot_write(chip, d->tap[k].slot, PULSAR_SLOT_IDLE);
 	dslot_write(chip, d->write_slot, PULSAR_SLOT_IDLE);
+	if (d->time_slot)
+		dslot_write(chip, d->time_slot, PULSAR_SLOT_IDLE);
 }
 
 /* ---- slot table bookkeeping (caller holds reg_lock) ---------------------------------------------- */
@@ -151,6 +166,7 @@ unsigned int pulsar_delay_max_slot(struct pulsar_card *chip)
 
 	list_for_each_entry(d, &chip->delays, list) {
 		m = max_t(unsigned int, m, d->write_slot);
+		m = max_t(unsigned int, m, d->time_slot);
 		for (k = 0; k < d->ntaps; k++)
 			m = max_t(unsigned int, m, d->tap[k].slot);
 	}
@@ -202,7 +218,7 @@ bool pulsar_delay_slot_used(struct pulsar_card *chip, unsigned int s)
 	unsigned int k;
 
 	list_for_each_entry(d, &chip->delays, list) {
-		if (d->write_slot == s)
+		if (d->write_slot == s || (s && d->time_slot == s))
 			return true;
 		for (k = 0; k < d->ntaps; k++)
 			if (d->tap[k].slot == s)
@@ -236,6 +252,8 @@ static void delay_free_mem(struct pulsar_card *chip, struct pulsar_delay *d)
 		dma_free_coherent(dev, d->ring_len * 4, d->ring, d->ring_dma);
 	if (d->out)
 		dma_free_coherent(dev, PULSAR_RING_BYTES, d->out, d->out_dma);
+	if (d->time)
+		dma_free_coherent(dev, PULSAR_RING_BYTES, d->time, d->time_dma);
 	vfree(d->line);
 	kfree(d);
 }
@@ -275,6 +293,15 @@ int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a)
 	case PULSAR_DELAY_RECORD:
 		maxtaps = 0;
 		break;
+	case PULSAR_DELAY_GLIDE:
+		if (!a->ntaps) {                /* only asked */
+			a->handle = 0;
+			return 0;
+		}
+		if (a->time_slot < 0x40 || a->time_slot >= PULSAR_SLOT_PC_FIRST || a->time_slot == a->write_slot)
+			return -EINVAL;
+		maxtaps = 1;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -299,11 +326,17 @@ int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a)
 	err = ring_alloc(chip, d->ring_len * 4, &d->ring, &d->ring_dma);
 	if (err)
 		goto fail;
-	if (a->kind == PULSAR_DELAY_256K || a->kind == PULSAR_DELAY_ER) {
+	if (a->kind == PULSAR_DELAY_GLIDE) {
+		d->time_slot = a->time_slot;
+		err = ring_alloc(chip, PULSAR_RING_BYTES, &d->time, &d->time_dma);
+		if (err)
+			goto fail;
+	}
+	if (a->kind == PULSAR_DELAY_256K || a->kind == PULSAR_DELAY_ER || a->kind == PULSAR_DELAY_GLIDE) {
 		err = ring_alloc(chip, PULSAR_RING_BYTES, &d->out, &d->out_dma);
 		if (err)
 			goto fail;
-		d->line_len = a->kind == PULSAR_DELAY_256K ? DLY_256K_LINE : DLY_ER_LINE;
+		d->line_len = a->kind == PULSAR_DELAY_256K ? DLY_256K_LINE : a->kind == PULSAR_DELAY_ER ? DLY_ER_LINE : DLY_GLIDE_LINE;
 		d->line = vzalloc(d->line_len * sizeof(s32));
 		if (!d->line) {
 			err = -ENOMEM;
@@ -325,7 +358,7 @@ int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a)
 	if (!chip->route_valid)                 /* need the block size and the table layout */
 		goto unlock;
 	err = -EBUSY;
-	if (slot_used(chip, d->write_slot))
+	if (slot_used(chip, d->write_slot) || (d->time_slot && slot_used(chip, d->time_slot)))
 		goto unlock;
 	for (k = 0; k < d->ntaps; k++) {
 		if (a->tap_slot[k]) {
@@ -351,6 +384,8 @@ int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a)
 	d->handle = ++chip->delay_next_handle;
 	/* start of a write slot (FUN_1800146e0): clear its window and the windows of its taps */
 	memset_io(chip->iobase + PULSAR_SLOT_WIN(d->write_slot), 0, 0x200);
+	if (d->time_slot)
+		memset_io(chip->iobase + PULSAR_SLOT_WIN(d->time_slot), 0, 0x200);
 	for (k = 0; k < d->ntaps; k++)
 		memset_io(chip->iobase + PULSAR_SLOT_WIN(d->tap[k].slot), 0, 0x200);
 	list_add_tail(&d->list, &chip->delays);
@@ -377,6 +412,13 @@ static void delay_release(struct pulsar_card *chip, struct pulsar_delay *d)
 {
 	unsigned long flags;
 
+	if (d->kind == PULSAR_DELAY_GLIDE) {    /* a DSP that still listens keeps the last word it got: let that be 0 */
+		spin_lock_irqsave(&chip->reg_lock, flags);
+		d->over = true;
+		memset(d->out, 0, PULSAR_RING_BYTES);
+		spin_unlock_irqrestore(&chip->reg_lock, flags);
+		msleep(10);
+	}
 	spin_lock_irqsave(&chip->reg_lock, flags);
 	delay_idle_entries(chip, d);
 	list_del(&d->list);
@@ -442,6 +484,10 @@ int pulsar_delay_param(struct pulsar_card *chip, const struct pulsar_delay_param
 	}
 	ntap = d->kind == PULSAR_DELAY_ER ? PULSAR_DELAY_MAX_TAPS : d->ntaps;
 	if (p->index >= ntap && p->param != PULSAR_DELAY_P_NTAPS) {
+		err = -EINVAL;
+		goto out;
+	}
+	if (d->kind == PULSAR_DELAY_GLIDE) {            /* its time is a signal */
 		err = -EINVAL;
 		goto out;
 	}
@@ -565,6 +611,62 @@ static void service_er(struct pulsar_card *chip, struct pulsar_delay *d, u32 pre
 	}
 }
 
+/* 2^-(k / 32), 30 binary places */
+static const u32 glide_pow[33] = {
+	1073741824, 1050733751, 1028218693, 1006186087, 984625594, 963527098,
+	942880699, 922676710, 902905651, 883558244, 864625413, 846098274,
+	827968132, 810226483, 792865000, 775875538, 759250125, 742980960,
+	727060411, 711481005, 696235434, 681316545, 666717336, 652430958,
+	638450708, 624770026, 611382493, 598281827, 585461881, 572916640,
+	560640218, 548626854, 536870912,
+};
+#define GLIDE_FAR   ((s64)10000 << 32)
+
+/* How far the reading place moves in one sample: 1 - 4^-(distance / 10000), 32 binary places */
+static s64 glide_by(s64 distance)
+{
+	/* 2 + 2 * distance / 10000, 0..4 with 20 binary places */
+	u32 x = ((u64)(clamp_t(s64, distance, -GLIDE_FAR, GLIDE_FAR) + GLIDE_FAR) >> 12) * 219902326ULL >> 40;
+	u32 k = x >> 15 & 31, whole = x >> 20;
+	u64 p = ((u64)glide_pow[k] << 15) - (u64)(glide_pow[k] - glide_pow[k + 1]) * (x & 0x7fff);   /* 45 places */
+
+	return (1LL << 32) - (s64)(p >> (11 + whole));   /* times 4 */
+}
+
+static void service_glide(struct pulsar_card *chip, struct pulsar_delay *d, u32 prev, u32 next, u32 blk)
+{
+	u32 thr = copy_threshold(chip), w0 = d->line_w, mask = d->line_len - 1, i;
+
+	if (d->over)
+		return;
+	copy_from_ring(d->ring, d->ring_len - 1, prev, d->line, d->line_len, &d->line_w, blk);
+	for (i = 0; i < blk; i++) {
+		s32 t = (s32)READ_ONCE(d->time[(prev + i) & (PULSAR_RING_FRAMES - 1)]), a, b;
+		s64 gap;
+		u32 r;
+
+		if (t > 0) {
+			d->want = clamp_t(s32, (s32)(((s64)t + 1024) >> 11), thr, PULSAR_GLIDE_MAX);
+			if (!d->at)
+				d->at = (s64)d->want << 32;
+		}
+		if (!d->at)
+			continue;                       /* the ring is silent from the start */
+		gap = ((s64)d->want << 32) - d->at;
+		if (gap < (1LL << 26) && gap > -(1LL << 26))
+			d->at += gap;                   /* there, less than 1/64 sample beside it */
+		else
+			d->at += glide_by(gap);
+		if (d->at < (s64)thr << 32)
+			d->at = (s64)thr << 32;         /* the newest sample there is */
+		r = w0 + i + thr - (u32)(d->at >> 32);
+		a = d->line[r & mask];
+		b = d->line[(r - 1) & mask];
+		WRITE_ONCE(d->out[(next + i) & (PULSAR_RING_FRAMES - 1)],
+			   (u32)(a + (s32)((((s64)b - a) * (u32)((u64)(u32)d->at >> 1)) >> 31)));
+	}
+}
+
 /* Called from the ISR after the IRQ was acknowledged (one IRQ per route.block frames). */
 void pulsar_delay_interrupt(struct pulsar_card *chip)
 {
@@ -601,6 +703,8 @@ void pulsar_delay_interrupt(struct pulsar_card *chip)
 			tap_update(chip, d, 0);     /* switches between direct and copied path */
 		} else if (d->kind == PULSAR_DELAY_ER) {
 			service_er(chip, d, prev, next, blk);
+		} else if (d->kind == PULSAR_DELAY_GLIDE) {
+			service_glide(chip, d, prev, next, blk);
 		}
 	}
 out:
