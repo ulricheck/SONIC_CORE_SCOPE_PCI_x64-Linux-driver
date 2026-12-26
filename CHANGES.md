@@ -21,6 +21,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |`diag` read a wrong sample clock|The counter has 15 bits, its wrap is counted|feature/board-types 113d1ee|Card|
 |A module that did not fit left memory reserved|Undone when any part does not fit|feature/midi-devices c4f3fcd|Simulated, in use|
 |The GUI failed with more than 6 DSPs, its keyboard always played the Pulsar II|Load bars from `status`, MIDI client of the window's card|feature/gui-boards e6761b8|Simulated. Window opened on the SCOPE SP by the owner, no sound|
+|An output kept its slot to other DSPs until its module was unloaded, long after the last reader was gone: "sync block full" after many edits|`_take_slot_back`: when a DSP has none left, an idle output goes back to its own word, readers on its DSP follow|fix/spare-sync-slots 8e3c878, on top of feature/glide-delay|Simulated (`tests/test_sync_slots.py`), not yet on a card|
 
 ### Added
 
@@ -48,7 +49,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 
 ### Tests
 
-`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
+`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
 
 ### Before the pull request
 
@@ -61,6 +62,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 - [x] Gliding delay lines on the SCOPE SP
 - [x] Eight gliding delay lines at once, time in the interrupt
 - [ ] Gliding delay lines on the Pulsar II
+- [ ] Sync slots taken back: on the card, any click for the readers that move?
 - [ ] Way back to the own clock on the card
 - [ ] Decide on the async cleanup: only with a spare card start and permission
 - [ ] README.md and README.it.md for the new user-visible features
