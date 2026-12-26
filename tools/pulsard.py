@@ -235,6 +235,7 @@ class Graph:
         self.devices_dir = None
         self.midi_dsp = None
         self.midi_fifo = None      # pulsar_midi.MidiFanOut
+        self.midi_sockets = None
         self._midi_readers = {}    # (module, input) -> DSP of the local copy of PC MIDI In that it reads
         self.lic = None            # pulsar_license.License (user's own key file), None = no licence
         self.unlock = None         # PlutoDsp.load unlock hook (uC computes the magic word, docs/presets_license.md)
@@ -334,7 +335,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"midi_any_dsp": self.midi_fifo is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
+        return {"midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -692,6 +693,32 @@ class Graph:
         threading.Thread(target=self.midi_bridge.serve, daemon=True, name="midi").start()
         print("pulsard: ALSA MIDI client '%s' ready (PC MIDI In on DSP%d)" % (name, dsp), flush=True)
         return nid
+
+    def start_midi_sockets(self, client=True):
+        """MIDI IN and OUT of the card's plate as an ALSA port. The modules are no nodes: nobody can take them apart."""
+        plate = self.b.plate_id
+        if plate not in boards.P_PLATES and not (self.b.dry_run and plate not in boards.PLATES):   # a simulated card names none
+            return False
+        import pulsar_midi as pmid
+        try:
+            mods, ops, ring, fifo = pmid.midi_socket_ops(self.rack, self.dsp_dir)
+        except (pm.LinkError, OSError) as e:
+            print("pulsard: no MIDI sockets: %s" % e, flush=True)
+            return False
+        self.execute(ops)
+        reader = pmid.SocketReader(self.b, ring, self.lock)
+        writer = pmid.SocketWriter(pmid.ScopeMidiFifo(self.b, fifo, lock=self.lock))
+        self.midi_sockets = {"modules": mods, "reader": reader, "writer": writer}
+        if client:
+            name = card_names(self.b.type)[2] + " Socket"
+            try:
+                bridge = self.midi_sockets["bridge"] = pmid.SocketBridge(reader, writer, name)
+            except Exception as e:
+                print("pulsard: no ALSA port for the MIDI sockets: %s" % e, flush=True)
+                return True
+            threading.Thread(target=bridge.serve, daemon=True, name="midi-sockets").start()
+            print("pulsard: ALSA MIDI client '%s' ready (MIDI IN and OUT of the card)" % name, flush=True)
+        return True
 
     # built-in instruments made of unprotected SCOPE modules (factory synths carry copy-protection atoms)
     BUILTINS = {"builtin:test_synth": "Pulsar Test Synth"}
@@ -1674,6 +1701,7 @@ def main():
         except Exception as e:
             graph.midi_dsp = None
             print("pulsard: MIDI input disabled: %s" % e, flush=True)
+        graph.start_midi_sockets()
     for cand in (a.devices_dir, "/var/lib/snd-pulsar/devices",
                  os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(a.dsp_dir))), "Devices")):
         if cand and os.path.isdir(cand):

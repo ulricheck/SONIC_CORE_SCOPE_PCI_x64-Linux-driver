@@ -30,11 +30,13 @@ Usage:
 """
 
 import argparse
+import collections
 import ctypes
 import ctypes.util
 import os
 import select
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -111,39 +113,49 @@ class MidiPacker:
         return out
 
 
-def unpack(words):
-    """SCOPE MIDI words -> raw bytes (the capture direction, scScope.sys FUN_18000c4a0 @0x18000c4a0)."""
-    out, sysex = bytearray(), False
-    for w in words:
-        w &= 0x7FFFFFFF
-        s, d1, d2 = (w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF
-        if s >= 0xF8:
+class MidiUnpacker:
+    """SCOPE MIDI words -> raw bytes (the capture direction, scScope.sys FUN_18000c4a0 @0x18000c4a0). A SysEx may
+    come in several calls."""
+
+    def __init__(self):
+        self.sysex = False
+
+    def feed(self, words):
+        out = bytearray()
+        for w in words:
+            w &= 0x7FFFFFFF
+            s, d1, d2 = (w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF
+            if s >= 0xF8:
+                out.append(s)
+                continue
+            if s == 0xF0:
+                if not self.sysex:
+                    out.append(0xF0)
+                    self.sysex = True
+                for d in (d1, d2):
+                    if d < 0xF0:
+                        out.append(d)
+                    else:
+                        out.append(0xF7)
+                        self.sysex = False
+                        break
+                continue
+            if self.sysex:
+                out.append(0xF7)
+                self.sysex = False
+            if s < 0x80:
+                continue
             out.append(s)
-            continue
-        if s == 0xF0:
-            if not sysex:
-                out.append(0xF0)
-                sysex = True
-            for d in (d1, d2):
-                if d < 0xF0:
-                    out.append(d)
-                else:
-                    out.append(0xF7)
-                    sysex = False
-                    break
-            continue
-        if sysex:
-            out.append(0xF7)
-            sysex = False
-        if s < 0x80:
-            continue
-        out.append(s)
-        n = _msg_len(s)
-        if n > 0:
-            out.append(d1)
-        if n > 1:
-            out.append(d2)
-    return bytes(out)
+            n = _msg_len(s)
+            if n > 0:
+                out.append(d1)
+            if n > 1:
+                out.append(d2)
+        return bytes(out)
+
+
+def unpack(words):
+    return MidiUnpacker().feed(words)
 
 
 # ============================================================================ delivery into the DSP FIFO
@@ -239,6 +251,63 @@ class MidiFanOut:
             f.send(words, timeout)
 
 
+class SocketReader:
+    """What arrives at the MIDI IN socket, collected by MIDI_Monitor_128: `pos` is the place of the next message, 0..127,
+    `buf` holds the last 128 (measured on a card: 300 messages in a row, none lost). At most 127 may come between two
+    reads, that is 40 ms of the densest MIDI."""
+
+    def __init__(self, card, info, lock=None):
+        self.card, self.info, self.lock = card, info, lock or threading.Lock()
+        self.at = None
+
+    def _word(self, addr):
+        with self.lock:                          # word by word: commands of the graph need not wait for a long burst
+            return self.card.get_value(self.info["dsp"], addr)
+
+    def skip(self):
+        self.at = self._word(self.info["pos"]) % self.info["len"]
+
+    def read(self):
+        n = self.info["len"]
+        if self.at is None:
+            self.skip()
+            return []
+        out, end = [], self._word(self.info["pos"]) % n
+        while self.at != end:
+            out.append(self._word(self.info["buf"] + self.at) & 0x7FFFFFFF)
+            self.at = (self.at + 1) % n
+        return out
+
+
+class SocketWriter:
+    """Words for the MIDI OUT socket, not faster than the cable takes them (31250 baud, 3125 bytes a second): the DSP
+    module behind it has a queue of its own, which must not run over."""
+    RATE, BURST, LIMIT = 3125.0, 24.0, 16384     # bytes a second, bytes at once after a pause, words waiting
+
+    def __init__(self, sink, clock=time.monotonic):
+        self.sink, self.clock = sink, clock
+        self.queue, self.dropped = collections.deque(), 0
+        self.credit, self.t = self.BURST, clock()
+
+    def put(self, words):
+        for w in words:
+            if len(self.queue) < self.LIMIT:
+                self.queue.append(w)
+            else:
+                self.dropped += 1
+
+    def pump(self):
+        now = self.clock()
+        self.credit, self.t = min(self.BURST, self.credit + (now - self.t) * self.RATE), now
+        while self.queue:
+            s = self.queue[0] >> 16 & 0xFF
+            n = 3 if s == 0xF0 else 1 + max(0, _msg_len(s))
+            if self.credit < n:
+                break
+            self.credit -= n
+            self.sink.send([self.queue.popleft()])
+
+
 class PrintWriter:
     """Stand-in writer for dry runs: prints the SetValue frames."""
 
@@ -273,6 +342,38 @@ def midi_source_ops(rack, dsp, dsp_dir=DEFAULT_DSP_DIR, name="PC MIDI In"):
     info = {"dsp": dsp, "fifo": fifo, "wpos": mod.value_slots[3],
             "rpos": mod.seg_mod + mod.cls.off_async_out(1), "midi_out": 0}
     return mod, ops, info
+
+
+def midi_socket_ops(rack, dsp_dir=DEFAULT_DSP_DIR):
+    """The MIDI sockets of a P-Plate, all on DSP0: IN -> a ring of 128 messages, a FIFO of the PC -> OUT.
+    Returns (modules, ops, info for SocketReader, info for ScopeMidiFifo). LinkError leaves nothing behind."""
+    import pulsar_modules as pm
+    mods, ops = [], []
+    try:
+        for f, name in (("P2MID_IN.dsp", "MIDI Socket In"), ("MIDI_Monitor_128.dsp", "MIDI Socket Buffer"),
+                        ("P2_MOU.dsp", "MIDI Socket Out")):
+            mod, o = rack.load(os.path.join(dsp_dir, f), 0, name=name)
+            mods.append(mod)
+            ops += o
+        feed, o, fifo = midi_source_ops(rack, 0, dsp_dir, name="MIDI Socket Feed")
+        mods.append(feed)
+        ops += o
+        rx, ring, tx, _ = mods
+        ops += rack.set_in_pad(ring, 2, 1)       # clock, start, stop too. No active sensing
+        ops += rack.connect(rx, 0, ring, 0) + rack.connect(feed, 0, tx, 0)
+        at = {}
+        for n in ("MIDIbufIn", "MIDIbuf"):
+            sym = pm._find_sym(ring.cls.obj, n, False)
+            if sym is None or sym.scnum <= 0:
+                raise pm.LinkError("%s: no symbol %s" % (ring.name, n))
+            sec = ring.cls.obj.sections[sym.scnum - 1]
+            at[n] = ring.base[sec.name[:8]] + sym.value - sec.vaddr
+    except (pm.LinkError, OSError):
+        for mod in reversed(mods):
+            rack.unload(mod)
+            free_tables(rack, mod)
+        raise
+    return mods, ops, {"dsp": 0, "pos": at["MIDIbufIn"], "buf": at["MIDIbuf"], "len": 128}, fifo
 
 
 def table_ops(rack, mod, i, values, elements=None, label=None):
@@ -389,8 +490,8 @@ def test_synth_ops(rack, dsp, voices=4, dsp_dir=DEFAULT_DSP_DIR):
 SND_SEQ_OPEN_DUPLEX = 3
 SND_SEQ_NONBLOCK = 1
 CAP_READ, CAP_WRITE, CAP_SUBS_READ, CAP_SUBS_WRITE = 1 << 0, 1 << 1, 1 << 5, 1 << 6
-TYPE_MIDI_GENERIC, TYPE_SYNTH, TYPE_HARDWARE, TYPE_SOFTWARE, TYPE_SYNTHESIZER, TYPE_APPLICATION = \
-    1 << 1, 1 << 10, 1 << 16, 1 << 17, 1 << 18, 1 << 20
+TYPE_MIDI_GENERIC, TYPE_SYNTH, TYPE_HARDWARE, TYPE_SOFTWARE, TYPE_SYNTHESIZER, TYPE_PORT, TYPE_APPLICATION = \
+    1 << 1, 1 << 10, 1 << 16, 1 << 17, 1 << 18, 1 << 19, 1 << 20
 SND_SEQ_QUEUE_DIRECT = 253
 SND_SEQ_ADDRESS_SUBSCRIBERS = 254
 SND_SEQ_ADDRESS_UNKNOWN = 253
@@ -424,6 +525,10 @@ def _lib():
         "snd_seq_poll_descriptors": (I, [P, ctypes.POINTER(_PollFd), ctypes.c_uint, ctypes.c_short]),
         "snd_seq_nonblock": (I, [P, I]),
         "snd_seq_parse_address": (I, [P, P, S]),
+        "snd_seq_port_info_malloc": (I, [ctypes.POINTER(P)]),
+        "snd_seq_port_info_free": (None, [P]),
+        "snd_seq_get_port_info": (I, [P, I, P]),
+        "snd_seq_port_info_get_read_use": (I, [P]),
         "snd_midi_event_new": (I, [ctypes.c_size_t, ctypes.POINTER(P)]),
         "snd_midi_event_free": (None, [P]),
         "snd_midi_event_no_status": (None, [P, I]),
@@ -442,6 +547,9 @@ class SeqClient:
     """ALSA sequencer client with one writable port ("Synth In"); every MIDI event that reaches it is
     converted back to raw bytes (snd_midi_event_decode, running status off) and handed to `on_bytes`."""
 
+    CAPS = CAP_WRITE | CAP_SUBS_WRITE
+    TYPES = TYPE_MIDI_GENERIC | TYPE_SYNTH | TYPE_HARDWARE | TYPE_SYNTHESIZER
+
     def __init__(self, name="Pulsar2 MIDI", port="Synth In", on_bytes=None):
         self.lib = _lib()
         self.h = ctypes.c_void_p()
@@ -450,8 +558,7 @@ class SeqClient:
         self.lib.snd_seq_set_client_name(self.h, name.encode())
         self.client = self.lib.snd_seq_client_id(self.h)
         self.port = self._chk(self.lib.snd_seq_create_simple_port(
-            self.h, port.encode(), CAP_WRITE | CAP_SUBS_WRITE,
-            TYPE_MIDI_GENERIC | TYPE_SYNTH | TYPE_HARDWARE | TYPE_SYNTHESIZER), "create port")
+            self.h, port.encode(), self.CAPS, self.TYPES), "create port")
         self.dec = ctypes.c_void_p()
         self._chk(self.lib.snd_midi_event_new(4096, ctypes.byref(self.dec)), "snd_midi_event_new")
         self.lib.snd_midi_event_no_status(self.dec, 1)
@@ -553,6 +660,77 @@ class SeqSender:
             self.lib.snd_midi_event_free(self.enc)
             self.lib.snd_seq_close(self.h)
             self.h = None
+
+
+class SocketSeq(SeqClient):
+    """ALSA client with one port for both directions, as the MIDI ports of other cards have."""
+    CAPS = SeqClient.CAPS | CAP_READ | CAP_SUBS_READ
+    TYPES = TYPE_MIDI_GENERIC | TYPE_HARDWARE | TYPE_PORT
+
+    def __init__(self, name, port, on_bytes=None):
+        super().__init__(name, port, on_bytes)
+        self.enc, self.info = ctypes.c_void_p(), ctypes.c_void_p()
+        self._chk(self.lib.snd_midi_event_new(4096, ctypes.byref(self.enc)), "snd_midi_event_new")
+        self._chk(self.lib.snd_seq_port_info_malloc(ctypes.byref(self.info)), "port info")
+
+    def listeners(self):
+        if self.lib.snd_seq_get_port_info(self.h, self.port, self.info) < 0:
+            return 0
+        return self.lib.snd_seq_port_info_get_read_use(self.info)
+
+    def send(self, data):
+        """To everybody who listens. The encoder keeps an unfinished message for the next call."""
+        ev, i = ctypes.create_string_buffer(EV_SIZE), 0
+        while i < len(data):
+            ctypes.memset(ev, 0, EV_SIZE)
+            k = self.lib.snd_midi_event_encode(self.enc, data[i:], len(data) - i, ev)
+            if k <= 0:
+                self.lib.snd_midi_event_reset_encode(self.enc)
+                break
+            i += k
+            if ev.raw[0] in (0, 255):                # SND_SEQ_EVENT_SYSTEM, _NONE: not complete yet
+                continue
+            ev[3], ev[13], ev[14], ev[15] = SND_SEQ_QUEUE_DIRECT, self.port, SND_SEQ_ADDRESS_SUBSCRIBERS, SND_SEQ_ADDRESS_UNKNOWN
+            self.lib.snd_seq_event_output_direct(self.h, ev)      # a listener with a full queue loses it, the others do not
+
+    def close(self):
+        if self.h:
+            self.lib.snd_midi_event_free(self.enc)
+            self.lib.snd_seq_port_info_free(self.info)
+        super().close()
+
+
+class SocketBridge:
+    """The MIDI sockets of the card as one ALSA port. Run `serve()` in a thread. The card is read every 3 ms, and only
+    while a program listens."""
+    PERIOD, LOOK = .003, .1                          # seconds: between two reads, between two looks for listeners
+
+    def __init__(self, reader, writer, name="Pulsar2 MIDI Socket"):
+        self.reader, self.writer = reader, writer
+        self.packer, self.unpacker = MidiPacker(), MidiUnpacker()
+        self.seq = SocketSeq(name, "MIDI", on_bytes=lambda data: writer.put(self.packer.feed(data)))
+        self.running, self.heard = True, False
+
+    def serve(self):
+        look = 0
+        while self.running:
+            self.seq.poll(self.PERIOD if self.heard or self.writer.queue else self.LOOK)
+            self.writer.pump()
+            now = time.monotonic()
+            if now >= look:
+                look, was = now + self.LOOK, self.heard
+                self.heard = self.seq.listeners() > 0
+                if self.heard and not was:
+                    self.reader.skip()
+                    self.unpacker = MidiUnpacker()
+            if self.heard:
+                words = self.reader.read()
+                if words:
+                    self.seq.send(self.unpacker.feed(words))
+        self.seq.close()
+
+    def stop(self):
+        self.running = False
 
 
 class MidiBridge:
