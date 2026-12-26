@@ -23,7 +23,7 @@ Sito del progetto: **https://pulsar.faghy.it/it**
 | Avvio dei 6 DSP (caricamento OS `puls2os*.21k`) | **funziona**: ogni DSP risponde |
 | Clock audio interno 44,1 kHz | **funziona** (verificato: 44.095 campioni/s) |
 | 48 kHz | **funziona** (predefinito, come PipeWire) |
-| Clock esterno | implementato, non ancora testato |
+| Word clock (`--clock word`), da una Sync Plate o dalla seconda scheda tramite il cavo bus | **funziona** a 44,1 kHz, con entrambe le schede. La perdita del clock non è gestita. S/PDIF e ADAT come clock non testati |
 | Caricamento moduli DSP (linker), uscite analogiche | **funziona**: tono di prova sulle uscite 1/2 |
 | Riproduzione audio dal PC (ALSA PCM, PipeWire) | **funziona**: uscita "Pulsar2 Stereo" |
 | Registrazione dagli ingressi analogici 1/2 | **funziona**: ingresso "Pulsar2 Stereo" |
@@ -41,8 +41,17 @@ Sito del progetto: **https://pulsar.faghy.it/it**
 | Dispositivi "Effect Package" con licenza: sbloccati dalla scheda con il **tuo** file di licenza SCOPE (`sudo pulsar-import-dsp --license TUOSERIALE.v5`) | **funzionante**: 107 dispositivi con licenza |
 | Preset di fabbrica (`.pre`): menu dei preset nel pannello del dispositivo, `pulsarctl load_preset` | **funzionante** |
 | MIDI dal PC (client ALSA sequencer "Pulsar2 MIDI") + synth di prova polifonico (4 voci) | **funzionante**: note e accordi intonati |
-| Numero di voci per singoli moduli polifonici (`pulsarctl load M_V_M16E.dsp voices=4`), salvato nei progetti | provato nella simulazione |
-| Synth di fabbrica (array di voci), porte ADAT/S/PDIF/MIDI | da fare |
+| Numero di voci per singoli moduli polifonici (`pulsarctl load M_V_M16E.dsp voices=4`), salvato nei progetti | **funziona** (provato sulla scheda) |
+| Scheda Scope con 14 DSP (PCI `14b5:0200`) | **funziona** (una scheda con P-Plate, avvio con `--untested`) |
+| Due schede in un PC, un servizio con il proprio socket per ciascuna | **funziona** |
+| 16 canali per direzione tra un programma e qualsiasi modulo DSP: dispositivo PCM "Pulsar2 DSP Bridge", nodi `bridge_play` e `bridge_rec` | **funziona** (scheda Scope, bit per bit) |
+| Prese MIDI IN e OUT della scheda come porta ALSA ("Pulsar2 MIDI Socket", "Scope MIDI Socket") | **funziona** |
+| Synth di fabbrica con ingresso note, ognuno su un solo DSP | **funziona**: EZSynth e miniscope provati sulla scheda Scope con licenza. I controller non hanno effetto, i synth più grandi non ci stanno |
+| Ingressi interni di un dispositivo come porte (`load_device` con `open`): intonazione, gate o cutoff come segnali | **funziona** (scheda Scope) |
+| Forme d'onda di un massimo di 16 segnali senza carico sui DSP: nodo `trace`, comando `trace` | **funziona** (scheda Scope) |
+| Otto lunghe linee di ritardo il cui tempo è un segnale: nodi `delay_in`, `delay_out` | **funziona** (scheda Scope) |
+| ADAT: i moduli SCOPE delle porte si caricano e passano l'audio | provato con cavi loop; non disponibile come canali ALSA |
+| S/PDIF, synth su più DSP | da fare |
 
 ## Architettura
 

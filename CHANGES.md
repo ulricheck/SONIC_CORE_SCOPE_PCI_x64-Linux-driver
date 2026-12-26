@@ -65,9 +65,9 @@ When you add something: one entry here, with the branch, the reason and how it w
 - [ ] Sync slots taken back: on the card, any click for the readers that move?
 - [ ] Way back to the own clock on the card
 - [ ] Decide on the async cleanup: only with a spare card start and permission
-- [ ] README.md and README.it.md for the new user-visible features
-- [ ] Take `--clock-tests` out, or say clearly that it is an experiment
-- [ ] Merge upstream `main`, run all tests again
+- [x] README.md and README.it.md for the new user-visible features (the Italian by us, to be read by the author)
+- [x] `--clock-tests` is called an experiment in its help and in the protocol
+- [ ] Merge upstream `main`, run all tests again (26 Dec: upstream is still at ff06f21, nothing to merge)
 - [ ] Ask the author: one package or single pull requests in the order of the branches
 
 Not part of it: branch `package`, our own Debian version 0.6.1+vosN with another maintainer.
