@@ -13,7 +13,8 @@ Description: Linux driver and modular environment for the Creamware / Sonic Core
  The card appears as an ALSA / PipeWire sound card (analog in/out, direct monitoring).
  .
  MODIFIED VERSION, not released by the original author (https://pulsar.faghy.it).
- Changed in December 2026: wiring fixes, a memory leak and a voice count in pulsard.
+ Changed in December 2026: wiring fixes, a memory leak and a voice count in pulsard,
+ 14 DSP cards, word clock, MIDI synths, 16 channels each way between programs and the DSPs.
  .
  The Sonic Core DSP files are not included: import them once from the SCOPE PCI 5.1
  installer with "sudo pulsar-import-dsp SONIC_CORE_SCOPE_PCI_v5.1.2709-x64_EN.exe".
