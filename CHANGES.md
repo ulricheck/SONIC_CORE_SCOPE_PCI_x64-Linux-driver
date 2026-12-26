@@ -33,7 +33,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |SCOPE devices with a note input, `voices`, licence checked as before. Each on one DSP|feature/midi-devices 438664f, b084d89|Card: EZSynth and miniscope, pitch, bend, release|
 |MIDI input on every DSP that has a synth, `midi_any_dsp` in `status`|feature/midi-devices e60d8d1|Card: twelve synths on seven DSPs|
 |Second PCM device "Pulsar2 DSP Bridge": 16 channels each way between a program and any DSP, nodes `bridge_play` and `bridge_rec`, `PULSAR_IOCTL_SET_BRIDGE`|feature/bridge-pcm 9e8f622|Card (SCOPE SP): 16 channels bit exact and in the same sample, 100 s, 898 samples there and back with blocks of 256. Changing the route while running and killed programs: simulated (`tests/kernel/run.sh`)|
-|MIDI IN and OUT sockets of the card as an ALSA port, "Pulsar2 MIDI Socket" or "Scope MIDI Socket", `midi_sockets` in `status`|feature/midi-sockets ff4b75f, on top of feature/bridge-pcm|Card: the DSP modules and the host side over the control socket, cable between both cards, all bytes right both ways. **The daemon's own port: simulated**|
+|MIDI IN and OUT sockets of the card as an ALSA port, "Pulsar2 MIDI Socket" or "Scope MIDI Socket", `midi_sockets` in `status`|feature/midi-sockets ff4b75f, on top of feature/bridge-pcm|Card: both cards at once, cable between them: notes, clock, SysEx of 302 bytes, 1000 controllers at the speed of the cable, all bytes right both ways|
 
 ### Compatibility
 
@@ -51,7 +51,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 
 - [ ] Bridge: several hours, and on the Pulsar II
 - [ ] Playback pointer: the card fetches a ring section up to about 5 samples after its counter has reached it. A program that lets ALSA silence what has been played (`silence_size` = boundary) loses words at section starts. Seen on the card. Report the pointer a little later, or document it
-- [ ] MIDI sockets through the daemon's own port, with a keyboard
+- [ ] MIDI sockets with a real keyboard
 - [ ] Way back to the own clock on the card
 - [ ] Decide on the async cleanup: only with a spare card start and permission
 - [ ] README.md and README.it.md for the new user-visible features
