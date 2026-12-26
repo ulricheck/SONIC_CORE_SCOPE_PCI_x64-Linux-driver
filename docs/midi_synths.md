@@ -193,7 +193,9 @@ device MIDI port -> [protection atom] -> (MIDI Channel Filter) -> MIDI Voice Con
    per-voice atoms (n instances): oscillators, filters, ADSRs, VCAs, key-follow tables ...
    ADSR "envelope sync output" -> MVC "Envelop Generator Sync Input" array (voice free / stealing)
    per-voice audio -> Mixer 16 (single atom, array input) -> mono FX (chorus, delay) -> device outputs
+PC MIDI In is loaded once per DSP that has a reader; the PC writes the notes into each copy (no async wire crosses DSPs)
 M_C_IO7 (controller filter) turns CCs into values for knobs (host binding, ignored for now)
+(it needs setup messages from a host script; pulsard leaves it out of synths, scope_device.without_controller_filter)
 ```
 
 ### 3.2 MIDI Voice Control is DSP code [C]
@@ -429,6 +431,10 @@ If there is no sound, read back these words with `get_value`: MVC note/gate (seg
 2. **MIDI wiring**: allow connections between MIDI pads (type 0xE). This is an ordinary async connect; across
    DSPs it is an export. A device's MIDI input port targets the MIDI pad(s) listed in `ports`.
 3. **Devices**:
+   - Done in pulsard for synths that fit on the DSP of the PC MIDI input: `load_device` takes `voices` (default 1),
+     refuses instead of splitting, and checks the licence as for every other device. A stored table that is all
+     zero is not uploaded (the tuning table would silence the synth). Changing the voices of a loaded device is
+     not implemented. Tested on the simulated cards only.
    - In `load_device`, use `scope_device.voice_plan()` when the plan has voice arrays. The node gets a "voices"
      parameter that rebuilds the device with a new n.
    - Apply `set_voices` with `set_voices_ops()` after loading.

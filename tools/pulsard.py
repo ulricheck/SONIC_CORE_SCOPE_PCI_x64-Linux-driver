@@ -22,18 +22,24 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
   load_project project                    reset, then rebuild the rack from a project; returns id map + errors
   reset                                   back to the base configuration
   set_gui gui                             store GUI data (layout) with the rack
-  devices [refresh]                       SCOPE devices (.dev) that can be built (no MIDI / licensed modules)
-  load_device file [dsp] [name] [params]  build a device: one node with the device's ports and parameters
+  devices [refresh]                       SCOPE devices (.dev) that can be built (complete, licensed, not too big)
+  load_device file [dsp] [name] [params] [voices]
+                                          build a device: one node with the device's ports and parameters
+                                          (voices: devices with a MIDI input, default 1)
+  clock source                            experiment, only with --clock-tests: sample clock from another source
   set_param id name value                 set a device parameter in display units (Hz, dB, %...)
 
 The rack is autosaved to /var/lib/snd-pulsar/current-project.json after every change and restored at start.
 
 Outputs are numbered async outputs first, then sync outputs (as the DSP module itself numbers them).
+Nodes "bridge_play" and "bridge_rec" are 16 channels each way of a second PCM device, for programs that work with
+the graph. An output can feed one channel only.
 Node "pc_play" is the audio coming from the PC (ALSA playback, 2 sync outputs); "pc_rec" is the audio going
 to the PC (ALSA capture, fixed to the analog inputs for now).
 """
 
 import argparse
+import errno
 import grp
 import json
 import math
@@ -48,6 +54,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pulsar_boards as boards   # noqa: E402
 import pulsar_loader as pl       # noqa: E402
 import pulsar_modules as pm      # noqa: E402
 import pulsar_delay as pdl       # noqa: E402  (host delay atoms of SCOPE devices, docs/pc_delay.md)
@@ -96,7 +103,14 @@ def _survey_one(path, dsp_dir, devices_dir):
             p = sd.plan(path, dsp_dir, {"@connected": []})
     except Exception:
         return None
-    if not p.get("complete") or p.get("needs_midi"):
+    voices_max = 0
+    if p.get("needs_midi"):                  # a synth: listed with one voice
+        try:
+            p = sd.voice_plan(path, 1, dsp_dir, base=p)
+            voices_max = max([1] + [m["voice_layout"]["n"] for m in p["modules"] if m.get("voice_layout")])
+        except Exception:
+            return None
+    if not p.get("complete"):
         return None
     import pulsar_license as plic
     lic = set()
@@ -118,10 +132,20 @@ def _survey_one(path, dsp_dir, devices_dir):
            "pc_delay": bool(p.get("pc_delays")), "licensed": [list(x) for x in sorted(lic)]}
     if p.get("midi_optional"):
         row["midi_optional"] = True
+    if voices_max:
+        row.update(midi=True, voices_max=voices_max)
     if full is not None:
         row.update(dynamic=True, cycles_max=full["dsp_cycles"], modules_max=len(full["modules"]),
                    complete_max=bool(full.get("complete")))
     return row
+
+
+def card_names(board):
+    """Default socket, autosave file and MIDI client name of the card's daemon."""
+    if board is boards.PULSAR2:
+        return "/run/pulsard.sock", "/var/lib/snd-pulsar/current-project.json", "Pulsar2 MIDI"
+    return ("/run/pulsard-%s.sock" % board.name, "/var/lib/snd-pulsar/current-project-%s.json" % board.name,
+            "%s MIDI" % board.name.capitalize())
 
 
 class Node:
@@ -137,13 +161,18 @@ class Node:
         return [{"index": k, "name": n, "sync": ports[n]["sync"], "midi": ports[n].get("midi", False)}
                 for k, n in enumerate(names)]
 
+    def _channels(self):
+        return [{"index": i, "name": str(i + 1), "sync": True} for i in range(len(pl.BRIDGE_PLAY_SLOTS))]
+
     def inputs(self):
         if self.kind == "device":
             return self._ports("in")
         if self.kind == "pc_delay":
             return self.pcd.inputs()
-        if self.kind == "pc_play":
+        if self.kind in ("pc_play", "bridge_play"):
             return []
+        if self.kind == "bridge_rec":
+            return self._channels()
         if self.kind == "pc_rec":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
         return [{"index": p.num, "name": p.short, "long": p.long, "sync": p.sync, "type": p.type,
@@ -156,8 +185,10 @@ class Node:
             return self.pcd.outputs()
         if self.kind == "pc_play":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
-        if self.kind == "pc_rec":
+        if self.kind in ("pc_rec", "bridge_rec"):
             return []
+        if self.kind == "bridge_play":
+            return self._channels()
         outs = [p for p in self.mod.cls.pads if p.kind == "async_out"] + \
                [p for p in self.mod.cls.pads if p.kind == "sync_out"]
         return [{"index": k, "name": p.short, "long": p.long, "sync": p.sync} for k, p in enumerate(outs)]
@@ -173,6 +204,8 @@ class Node:
             if pl_.get("dynamic_ports"):
                 d.update(dynamic_ports=pl_["dynamic_ports"], dsps=self.dev.get("dsps"),
                          connected=self.dev["switch_values"].get("@connected", []))
+            if self.dev.get("voices"):
+                d["voices"] = self.dev["voices"]
             d.update(file=self.dev["file"], cycles=pl_["dsp_cycles"], modules=len(self.dev["inner"]),
                      params=[dict(name=q["name"], unit=q.get("unit") or "", min=q.get("min"), max=q.get("max"),
                                   default=q.get("default"), curve=q.get("curve"), discrete=bool(q.get("discrete")),
@@ -192,13 +225,17 @@ class Graph:
     def __init__(self, board, dsp_dir, rate, handles):
         self.b, self.dsp_dir, self.rate = board, dsp_dir, rate
         self.rack = handles["rack"]
+        self.dsp_order = tuple(range(2, board.type.num_dsp)) + (1, 0)      # DSP0/1 (analog I/O) last
         self.nodes, self.wires, self.values = {}, {}, {}     # wires: (dst, in) -> (src, out)
         self.lock = threading.Lock()
+        self.clock_tests = False
         self._next = 1
         self._catalog = None
         self._devices = None
         self.devices_dir = None
         self.midi_dsp = None
+        self.midi_fifo = None      # pulsar_midi.MidiFanOut
+        self._midi_readers = {}    # (module, input) -> DSP of the local copy of PC MIDI In that it reads
         self.lic = None            # pulsar_license.License (user's own key file), None = no licence
         self.unlock = None         # PlutoDsp.load unlock hook (uC computes the magic word, docs/presets_license.md)
         self.add_node("pc_play", "PC Playback", dsp=None, fixed=True, nid="pc_play")
@@ -222,6 +259,7 @@ class Graph:
                 self.wires[(ano, ch)] = (pc, 0)
             self.wires[("pc_rec", ch)] = (ani, ch)
         self.default_wires = dict(self.wires)
+        self.pc_rec_slots = set(h["cap_slots"])               # of the stereo device
         self.gui = {}                                        # opaque GUI data (layout), kept in projects
         self.state_file = None                               # autosave target (set by main)
         self.host_words = pdl.HostWords()                    # BAR dwords for DSP async -> host delay times
@@ -251,6 +289,9 @@ class Graph:
 
     def _unload_mod(self, mod):
         ops = self.rack.unload(mod)
+        if getattr(mod, "tables", None):
+            import pulsar_midi as pmid
+            pmid.free_tables(self.rack, mod)
         self._slot_pool[mod.dsp] += [x for x in mod.sync_slots if x >= 0]
         mod.sync_slots = [-1] * len(mod.sync_slots)
         return ops
@@ -278,6 +319,12 @@ class Graph:
                         "dm_free": sum(n for _, n in d.dm.free_ranges())})
         return out
 
+    def set_licence(self, lic):
+        import pulsar_license as plic
+        uc = self.b.type.uc_dsp
+        syms = {k: self.rack.dsp[uc].sym(k) for k in ("ucMagicDest", "ucDataOut", "ucBytePosOut", "ucCmdOut")}
+        self.lic, self.unlock = lic, plic.unlock_hook(lic, syms, uc)
+
     def execute(self, ops):
         pm.execute(self.b, ops)
 
@@ -287,7 +334,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"rate": self.rate, "dsps": self.dsp_load(),
+        return {"midi_any_dsp": self.midi_fifo is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -339,7 +386,7 @@ class Graph:
         budget = CORE_CLOCK / self.rate * (1 - CYCLE_RESERVE)
         need = cycles(cls) + (cls.syncCycles >> 16) * (voices or 0)
         best = None
-        for d in (2, 3, 4, 5, 1, 0):                # keep DSP0/1 (analog I/O) for last
+        for d in self.dsp_order:
             cyc = self._dsp_cycles(d)
             if cyc + need <= budget and (best is None or cyc < best[1]):
                 best = (d, cyc)
@@ -381,7 +428,7 @@ class Graph:
     def _src_ep(self, src, out, depth=0):
         """Real source (node id, output) of output `out` of node `src`, or None (silence)."""
         n = self.node(src)
-        if n.kind in ("pc_play", "module", "pc_delay"):
+        if n.kind in ("pc_play", "bridge_play", "module", "pc_delay"):
             if out >= len(n.outputs()):
                 raise GraphError("%s has no output %d" % (src, out))
             return (src, out)
@@ -391,6 +438,8 @@ class Graph:
         if out >= len(names):
             raise GraphError("%s has no output %d" % (src, out))
         port = next(q for q in n.dev["plan"]["ports"] if q["dir"] == "out" and q["name"] == names[out])
+        if port.get("no_source"):
+            raise GraphError("the MIDI output of %s is not available" % src)
         if port.get("target"):
             key, k = port["target"]
             return (n.dev["inner"][key], k)
@@ -404,7 +453,7 @@ class Graph:
 
     def _dst_eps(self, dst, inp):
         n = self.node(dst)
-        if n.kind in ("module", "pc_delay"):
+        if n.kind in ("module", "pc_delay", "bridge_rec"):
             if inp >= len(n.inputs()):
                 raise GraphError("%s has no input %d" % (dst, inp))
             return [(dst, inp)]
@@ -418,9 +467,12 @@ class Graph:
 
     def _link(self, ep, dnid, i):
         """Wire source endpoint ep (or silence when None) to input i of module dnid."""
-        dn = self.nodes[dnid]
+        dn, copy = self.nodes[dnid], None
         if dn.kind == "pc_delay":
             self._link_pc_delay(ep, dnid, i)
+            return
+        if dn.kind == "bridge_rec":
+            self._link_bridge(ep, i)
             return
         if ep is None:
             ops = self.rack.disconnect(dn.mod, i)
@@ -430,10 +482,61 @@ class Graph:
             if ep[1] not in (0, 1):
                 raise GraphError("pc_play has outputs 0 and 1")
             ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.PLAY_SLOTS[ep[1]])  # broadcast
+        elif ep[0] == "bridge_play":
+            ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.BRIDGE_PLAY_SLOTS[ep[1]])
         else:
-            ops = self.rack.connect(self.nodes[ep[0]].mod, ep[1], dn.mod, i)
+            src = self.nodes[ep[0]].mod
+            if ep[0] == "pc_midi" and dn.mod.dsp != src.dsp and self.midi_fifo is not None:
+                src = self._midi_copy(dn.mod.dsp)
+                copy = dn.mod.dsp
+            ops = self.rack.connect(src, ep[1], dn.mod, i)
         self.execute(ops)
         self.values.pop((dnid, i), None)
+        self._midi_readers.pop((dnid, i), None)
+        if copy is not None:
+            self._midi_readers[dnid, i] = copy
+        self._drop_midi_copies()
+
+    # ---- the bridge: channels between a program on the PC and any DSP (second PCM device, pulsar_uapi.h SET_BRIDGE)
+    def start_bridge(self):
+        """False when the driver has no bridge: an older one, or a program that does not let go of the old stream."""
+        n = len(pl.BRIDGE_PLAY_SLOTS)
+        # An idle slot repeats its window of 128 words, random after power-on
+        for slot in pl.BRIDGE_PLAY_SLOTS:
+            for k in range(0x80):
+                self.b.bar.wr(pl.SRAM + 0x80 * slot + k, 0)
+        for tries in range(20):
+            try:
+                pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS, [0] * n)
+                break
+            except OSError as e:
+                if e.errno != errno.EBUSY or tries == 19:
+                    print("pulsard: no bridge channels: %s" % e, flush=True)
+                    return False
+                time.sleep(.1)
+        self.bridge_cap = [0] * n
+        self.add_node("bridge_play", "Bridge Playback", fixed=True, nid="bridge_play")
+        self.add_node("bridge_rec", "Bridge Record", fixed=True, nid="bridge_rec")
+        return True
+
+    def _link_bridge(self, ep, ch):
+        slot = 0
+        if ep is not None:
+            src = self.nodes[ep[0]]
+            if src.kind != "module" or ep[1] < src.mod.cls.numAsyncOut:
+                raise GraphError("%s output %d cannot go to the PC: no audio output of a module" % ep)
+            j = ep[1] - src.mod.cls.numAsyncOut
+            addr, ops = self.rack.share_sync_output(src.mod, j)
+            self.execute(ops)
+            slot = (addr - 0xC000) // 2
+            taken = [k for k, s in enumerate(self.bridge_cap) if s == slot and k != ch]
+            if taken or slot in self.pc_rec_slots:
+                raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
+        want = list(self.bridge_cap)
+        want[ch] = slot
+        if want != self.bridge_cap:
+            pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS, want)
+            self.bridge_cap = want
 
     def _refresh_from(self, dev):
         """Re-link everything fed by the outputs of device `dev` (after its inputs or switches changed)."""
@@ -444,7 +547,7 @@ class Graph:
                     self._link(ep, dn, ii)
 
     def connect(self, src, out, dst, inp):
-        if self.node(dst).kind not in ("module", "device"):
+        if self.node(dst).kind not in ("module", "device", "bridge_rec"):
             raise GraphError("%s has no wirable inputs" % dst)
         targets = self._dst_eps(dst, inp)
         ep = self._src_ep(src, out)
@@ -465,7 +568,14 @@ class Graph:
             targets = self._dst_eps(dst, inp)
             ep = self._src_ep(src, out)
         for dn, i in targets:
-            self._link(ep, dn, i)
+            try:
+                self._link(ep, dn, i)
+            except Exception:
+                if self.nodes[dst].kind == "bridge_rec":     # still carries what it did
+                    self.wires.pop((dst, inp))
+                    if prev is not None:
+                        self.wires[(dst, inp)] = prev
+                raise
         self.values.pop((dst, inp), None)
         if self.nodes[dst].kind == "device":
             self._refresh_from(dst)
@@ -476,7 +586,7 @@ class Graph:
 
     def disconnect(self, dst, inp):
         dn = self.node(dst)
-        if dn.kind not in ("module", "device"):
+        if dn.kind not in ("module", "device", "bridge_rec"):
             raise GraphError("%s inputs cannot be changed" % dst)
         for t, i in self._dst_eps(dst, inp):
             self._link(None, t, i)
@@ -504,6 +614,8 @@ class Graph:
         if n.fixed:
             raise GraphError("%s is part of the base configuration (levels are in the ALSA mixer)" % nid)
         self.execute(self.rack.set_in_pad(n.mod, inp, int(value) & 0xFFFFFFFF))
+        if self._midi_readers.pop((nid, inp), None) is not None:
+            self._drop_midi_copies()
         self.wires.pop((nid, inp), None)
         self.values[(nid, inp)] = int(value) & 0xFFFFFFFF
 
@@ -530,6 +642,9 @@ class Graph:
         for k in [k for k in self.values if k[0] == nid]:
             self.values.pop(k)
         del self.nodes[nid]
+        for k in [k for k in self._midi_readers if k[0] == nid]:
+            self._midi_readers.pop(k)
+        self._drop_midi_copies()
 
     # ---- SCOPE devices (.dev): several DSP modules + internal wires + parameters with units (scope_device.py)
     def _device_path(self, file):
@@ -539,19 +654,43 @@ class Graph:
         return path
 
     # ---- MIDI from the PC (ALSA sequencer client "Pulsar2 MIDI" -> SNC2MIDI FIFO, docs/midi_synths.md)
-    def start_midi(self, dsp=2):
+    def _midi_copy(self, dsp):
+        """The MIDI source module on `dsp`, loaded when a module there is first wired to PC MIDI In."""
+        import pulsar_midi as pmid
+        if dsp not in self.midi_fifo.fifos:
+            mod, ops, info = pmid.midi_source_ops(self.rack, dsp, self.dsp_dir)
+            self.execute(ops)
+            f = pmid.ScopeMidiFifo(self.b, info, lock=self.lock)
+            f.mod = mod
+            self.midi_fifo.fifos[dsp] = f
+        return self.midi_fifo.fifos[dsp].mod
+
+    def _drop_midi_copies(self):
+        if self.midi_fifo is None or len(self.midi_fifo.fifos) < 2:
+            return
+        for d in set(self.midi_fifo.fifos) - {self.midi_dsp} - set(self._midi_readers.values()):
+            f = self.midi_fifo.fifos.pop(d)
+            f.closed = True                      # commands hold the lock, the MIDI thread writes under it
+            self.execute(self._unload_mod(f.mod))
+
+    def start_midi(self, dsp=2, client=True):
+        name = card_names(self.b.type)[2]
         import pulsar_midi as pmid
         mod, ops, info = pmid.midi_source_ops(self.rack, dsp, self.dsp_dir)
         self.execute(ops)
         nid = self.add_node("module", "PC MIDI In", mod, fixed=True, nid="pc_midi")
-        self.midi_fifo = pmid.ScopeMidiFifo(self.b, info, lock=self.lock)
+        self.midi_fifo = pmid.MidiFanOut()
+        fifo = self.midi_fifo.fifos[dsp] = pmid.ScopeMidiFifo(self.b, info, lock=self.lock)
+        fifo.mod = mod
+        if not client:
+            return nid
         try:
-            self.midi_bridge = pmid.MidiBridge(self.midi_fifo, "Pulsar2 MIDI")
+            self.midi_bridge = pmid.MidiBridge(self.midi_fifo, name)
         except Exception as e:                     # no ALSA sequencer (e.g. dry run in a container)
             print("pulsard: MIDI client unavailable: %s" % e, flush=True)
             return nid
         threading.Thread(target=self.midi_bridge.serve, daemon=True, name="midi").start()
-        print("pulsard: ALSA MIDI client 'Pulsar2 MIDI' ready (PC MIDI In on DSP%d)" % dsp, flush=True)
+        print("pulsard: ALSA MIDI client '%s' ready (PC MIDI In on DSP%d)" % (name, dsp), flush=True)
         return nid
 
     # built-in instruments made of unprotected SCOPE modules (factory synths carry copy-protection atoms)
@@ -630,18 +769,23 @@ class Graph:
                     for k in b["keys"]]
         return [(k, b["in"], int(round(value)) & 0xFFFFFFFF) for k in b["keys"]]
 
-    def _plan(self, path, switch_values=None):
+    def _plan(self, path, switch_values=None, voices=None):
+        """Checked plan of a device; one with a note input (synth) is expanded for `voices` voices, default 1."""
         import scope_device as sd
+        if voices is not None and int(voices) < 1:
+            raise GraphError("voices must be 1 or more")
         p = sd.plan(path, self.dsp_dir, switch_values or None)
+        if p.get("needs_midi"):
+            p = sd.voice_plan(path, int(voices or 1), self.dsp_dir, base=p)
+        elif voices is not None:
+            raise GraphError("%s has no voices to set" % os.path.basename(path))
         if not p.get("complete"):
             raise GraphError("%s cannot be built yet: %s" % (os.path.basename(path),
                                                             "; ".join(p.get("unsupported") or ["incomplete"])))
-        if p.get("needs_midi"):
-            raise GraphError("%s needs MIDI, not supported yet" % os.path.basename(path))
         missing = self.unlicensed(p)
         if missing:
             raise GraphError("%s needs a SCOPE licence you do not have: %s" % (os.path.basename(path), ", ".join(missing)))
-        return p
+        return sd.without_controller_filter(p) if p.get("needs_midi") else p      # after the licence check
 
     def unlicensed(self, p):
         """Names of the plan's licensed modules (magicProt + seg_id) not covered by the user's key file."""
@@ -656,15 +800,16 @@ class Graph:
                     out.append(m["dsp_file"])
         return sorted(set(out))
 
-    def load_device(self, file, dsp=None, title=None, params=None, structure=None):
+    def load_device(self, file, dsp=None, title=None, params=None, structure=None, voices=None):
         """Build a SCOPE device as one node.  `structure` = plan inputs of dynamic devices (docs/device_format.md
         §10): {"@connected": [port names]} for the mixers whose channels exist only while their pads are
-        connected; knob overrides are set through the structure parameters instead."""
+        connected; knob overrides are set through the structure parameters instead.
+        `voices`: devices with a note input only; they always run on one DSP."""
         import scope_device as sd
         if file in self.BUILTINS:
             return self._load_builtin(file, dsp, title, params)
         path = self._device_path(file)
-        p0 = self._plan(path)
+        p0 = self._plan(path, voices=voices)
         sv = {}
         if p0.get("dynamic_ports"):                 # pulsard state: nothing is connected to a new device
             sv["@connected"] = sorted(set((structure or {}).get("@connected") or []) & set(p0["dynamic_ports"]))
@@ -675,7 +820,7 @@ class Graph:
                 for key, inp, raw in sd.targets_raw(plist[name], float(v), self.rate):
                     if inp == "switch":
                         sv[key] = raw
-        p = self._plan(path, sv) if sv else p0
+        p = self._plan(path, sv, voices) if sv else p0
         dev_id = "n%d" % self._next
         self._next += 1
         rel = os.path.relpath(path, self.devices_dir) if self.devices_dir and path.startswith(self.devices_dir) else path
@@ -684,14 +829,22 @@ class Graph:
                     "in_names": [q["name"] for q in p["ports"] if q["dir"] == "in"],
                     "out_names": [q["name"] for q in p["ports"] if q["dir"] == "out"],
                     "params_list": self._params_list(p), "params": {}, "user_params": set(),
-                    "host_funcs": self._host_funcs(p), "dsps": []}
+                    "host_funcs": self._host_funcs(p), "dsps": [], "voices": p.get("voices")}
         self.nodes[dev_id] = node
-        try:
-            self._build(node, dsp)
-        except Exception:
-            self._teardown(node)
-            del self.nodes[dev_id]
-            raise
+        wish = [dsp]
+        if dsp is None and p.get("needs_midi"):              # one whole DSP is wanted: the next one if memory is short
+            budget = CORE_CLOCK / self.rate * (1 - CYCLE_RESERVE)
+            wish = [d for d in sorted(self.dsp_order, key=lambda x: x != self.midi_dsp)
+                    if self._dsp_cycles(d) + p["dsp_cycles"] <= budget] or [None]
+        for k, d in enumerate(wish):
+            try:
+                self._build(node, d)
+                break
+            except Exception:
+                self._teardown(node)
+                if k + 1 == len(wish):
+                    del self.nodes[dev_id]
+                    raise
         for q in node.dev["params_list"]:
             node.dev["params"][q["name"]] = q.get("default")
         for name, v in (params or {}).items():
@@ -703,7 +856,8 @@ class Graph:
         """Load and wire all modules of the device's current plan (n.dev["inner"] must be empty)."""
         import scope_device as sd
         p, inner = n.dev["plan"], n.dev["inner"]
-        place = self._place(p, [m for m in p["modules"] if m.get("kind") != "pc_delay"], dsp, p["name"])
+        place = self._place(p, [m for m in p["modules"] if m.get("kind") != "pc_delay"], dsp, p["name"],
+                            prefer=n.dev["dsps"] if p.get("needs_midi") else None)      # rebuilt: stays where it was
         for key in p["order"]:
             m = next(x for x in p["modules"] if x["key"] == key)
             if m.get("kind") == "pc_delay":
@@ -713,6 +867,7 @@ class Graph:
             self.nodes[nid].parent = n.id
             inner[key] = nid
         self._set_voices(p, inner)
+        self._set_tables(p, inner)
         self._setup_pc_delays(p, inner)          # before the wires: sources move to comm slots
         for w in p["wires"]:
             if self.nodes[inner[w["dst_key"]]].kind == "pc_delay" and w["in"] == 0:
@@ -747,8 +902,10 @@ class Graph:
         """Unload every module of the device and build it again from its switch values (keeps the node, its
         external wires and the parameter values)."""
         self._teardown(n)
-        p = self._plan(n.dev["path"], n.dev["switch_values"])
+        p = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"))
         n.dev.update(plan=p, params_list=self._params_list(p), host_funcs=self._host_funcs(p))
+        for q in n.dev["params_list"]:                       # controls that appear with a switch
+            n.dev["params"].setdefault(q["name"], q.get("default"))
         self._build(n)
         n.dev["applied"] = dict(n.dev["switch_values"])
         for name in sorted(n.dev.get("user_params") or ()):
@@ -770,6 +927,15 @@ class Graph:
         for sv in p.get("set_voices") or []:
             if sv["key"] in inner and (only is None or sv["key"] in only):
                 self.execute(pmid.set_voices_ops(self.rack, self.nodes[inner[sv["key"]]].mod, sv["voices"]))
+
+    def _set_tables(self, p, inner, only=None):
+        """Tables stored in the device (velocity, aftertouch, key follow).  One that is all zero was never filled in:
+        the module keeps its own.  This matters for the tuning, where zeros would give every note frequency 0."""
+        import pulsar_midi as pmid
+        for t in p.get("tables") or []:
+            if any(t["values"]) and t["key"] in inner and (only is None or t["key"] in only):
+                self.execute(pmid.table_ops(self.rack, self.nodes[inner[t["key"]]].mod, t["in"], t["values"],
+                                            t["elements"]))
 
     def _push_host_funcs(self, n, only=None):
         """Write the outputs of the emulated host scripts (Pan, Ch1632X ...) from their current state."""
@@ -809,17 +975,30 @@ class Graph:
                 load[m["fixed_dsp"]] += m["cycles"] or 0
             else:
                 free.append(m)
-        order = (2, 3, 4, 5, 1, 0)
+        order = self.dsp_order
         need = sum(m["cycles"] or 0 for m in free)
+        if p.get("needs_midi"):
+            # notes and gates are async; such wires between DSPs are not safe, so a synth is never split. It can run on
+            # any DSP: PC MIDI In gets a copy there
+            if dsp is None and prefer:
+                dsp = prefer[0]                      # new modules of a synth that is running
+            ds = [int(dsp)] if dsp is not None else sorted(order, key=lambda x: x != self.midi_dsp)
+            ds = [d for d in ds if all(x == d for x in out.values())]
+            d = next((d for d in ds if load[d] + need <= budget), None)
+            if d is None:
+                raise GraphError("%s must run on one DSP: it needs %d cycles, at most %d are free on DSP%s"
+                                 % (name, need, max([0] + [budget - load[d] for d in ds]), "/".join(map(str, ds))))
+            return dict(out, **{m["key"]: d for m in free})
         if dsp is not None:
             for m in free:
                 out[m["key"]] = int(dsp)
             return out
         if not free:
             return out
-        # many host delay lines = many capture slots: only DSP5's sync block can grow past 11 (pc_delay.md §6)
-        if len(p.get("pc_delays") or []) > 8 and load[5] + need <= budget:
-            return dict(out, **{m["key"]: 5 for m in free})
+        # many host delay lines = many capture slots: only the last DSP's sync block can grow past 11 (pc_delay.md §6)
+        last = len(self.rack.dsp) - 1
+        if len(p.get("pc_delays") or []) > 8 and load[last] + need <= budget:
+            return dict(out, **{m["key"]: last for m in free})
         fits = [d for d in order if load[d] + need <= budget]
         near = [d for d in (prefer or ()) if d in fits]        # a growing device stays where it is
         if grow and not near:
@@ -1005,6 +1184,12 @@ class Graph:
             out.append(row)
         return out
 
+    def clock(self, source):
+        """Experiment: other clock source, see ClockMixin.clock_source. Sound stops for a moment."""
+        if not self.clock_tests:
+            raise GraphError("start the daemon with --clock-tests to change the clock source")
+        return self.b.clock_source(source, self.rate)
+
     def presets(self, dev_id):
         import scope_device as sd
         n = self.node(dev_id)
@@ -1053,7 +1238,7 @@ class Graph:
     def _replan_diff(self, n):
         import scope_device as sd
         old = n.dev["plan"]
-        new = self._plan(n.dev["path"], n.dev["switch_values"])
+        new = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"))
         inner = n.dev["inner"]
         new_mods = {m["key"]: m for m in new["modules"]}
         removed = [k for k in reversed(old["order"]) if k in inner and k not in new_mods]
@@ -1085,6 +1270,7 @@ class Graph:
         ov = {x["key"]: x["voices"] for x in old.get("set_voices") or []}
         self._set_voices(new, inner, only={x["key"] for x in new.get("set_voices") or []
                                            if x["key"] in added or ov.get(x["key"]) != x["voices"]})
+        self._set_tables(new, inner, only=set(added))
         disc, conn = sd.rewire(old, new)
         for dk, i in disc:
             if dk in inner and dk not in added:
@@ -1099,6 +1285,8 @@ class Graph:
         old_t = {q["name"]: q.get("targets") or [] for q in old["ports"] if q["dir"] == "in"}
         n.dev["plan"] = new
         n.dev["params_list"] = self._params_list(new)
+        for q in n.dev["params_list"]:                       # controls that appear with a switch
+            n.dev["params"].setdefault(q["name"], q.get("default"))
         n.dev["host_funcs"] = self._host_funcs(new)
         n.dev["dsps"] = sorted({self.nodes[x].dsp for x in inner.values() if self.nodes[x].dsp is not None})
         for k, name in enumerate(n.dev["in_names"]):
@@ -1138,10 +1326,10 @@ class Graph:
         return self.builtin_entries() + ok
 
     def _scope_devices(self, refresh=False):
-        """Usable SCOPE devices (complete plan, no MIDI), cached; devices() drops the ones the licence does not cover."""
+        """Usable SCOPE devices (complete plan), cached; devices() drops the ones the licence does not cover."""
         if self._devices is not None and not refresh:
             return self._devices_usable()
-        cache = "/var/cache/pulsard/devices-v4.json"
+        cache = "/var/cache/pulsard/devices-v5.json"
         if not refresh and os.path.exists(cache):
             try:
                 with open(cache) as f:
@@ -1172,7 +1360,9 @@ class Graph:
     def _devices_usable(self):
         if self._pc_delay_ok is None:
             self._pc_delay_ok = pdl.supported(self.b.bar)
-        return [r for r in self._devices if self._pc_delay_ok or not r.get("pc_delay")]
+        budget = CORE_CLOCK / self.rate * (1 - CYCLE_RESERVE)              # a synth has to fit on one DSP
+        return [r for r in self._devices if (self._pc_delay_ok or not r.get("pc_delay")) and
+                not (r.get("midi") and r["cycles"] > budget)]
 
     def _new_pc_delay(self, m, key):
         nid = self.add_node("pc_delay", key.split("/")[-1], dsp=None)
@@ -1249,6 +1439,7 @@ class Graph:
                        # dynamic / multi-DSP devices are placed again when they are rebuilt
                        "dsp": None if n.dev["plan"].get("dynamic_ports") or len(n.dev.get("dsps") or ()) > 1
                        else n.dsp},
+                      **({"voices": n.dev["voices"]} if n.dev.get("voices") else {}),
                       **({"structure": {"@connected": n.dev["switch_values"]["@connected"]}}
                          if n.dev["switch_values"].get("@connected") else {}))
                  for n in self.nodes.values() if n.kind == "device"]
@@ -1279,7 +1470,7 @@ class Graph:
             try:
                 if "device" in m:
                     ids[m["id"]] = self.load_device(m["device"], m.get("dsp"), m.get("title"), m.get("params"),
-                                                    m.get("structure"))
+                                                    m.get("structure"), m.get("voices"))
                 else:
                     ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"), m.get("voices"))
             except Exception as e:                           # keep going: report what could not be restored
@@ -1365,11 +1556,13 @@ class Handler(socketserver.StreamRequestHandler):
                         res = {}
                     elif cmd == "load_device":
                         res = {"id": g.load_device(req["file"], req.get("dsp"), req.get("name"), req.get("params"),
-                                                   req.get("structure"))}
+                                                   req.get("structure"), req.get("voices"))}
                     elif cmd == "meters":
                         res = {"meters": g.meters(req["id"])}
                     elif cmd == "peek":
                         res = {"words": g.peek(req)}
+                    elif cmd == "clock":
+                        res = g.clock(req["source"])
                     elif cmd == "presets":
                         res = {"presets": g.presets(req["id"])}
                     elif cmd == "load_preset":
@@ -1417,7 +1610,7 @@ def sd_notify(msg):
 
 def main():
     ap = argparse.ArgumentParser(description="Pulsar II DSP daemon")
-    ap.add_argument("--socket", default="/run/pulsard.sock")
+    ap.add_argument("--socket", help="default /run/pulsard.sock (Pulsar II), /run/pulsard-<type>.sock (other cards)")
     ap.add_argument("--group", default="audio", help="group allowed to use the socket")
     ap.add_argument("--resource", help="hwdep device (/dev/snd/hwC<n>D0); default: auto")
     ap.add_argument("--dsp-dir", default=pl.DEFAULT_DSP_DIR)
@@ -1430,7 +1623,12 @@ def main():
     ap.add_argument("--no-midi", action="store_true", help="no ALSA MIDI client / PC MIDI In node")
     ap.add_argument("--state", default=None,
                     help="autosave of the current rack, restored at start ('' disables; default "
-                         "/var/lib/snd-pulsar/current-project.json, none with --dry-run)")
+                         "/var/lib/snd-pulsar/current-project[-<type>].json, none with --dry-run)")
+    ap.add_argument("--untested", action="store_true", help="allow a card type without tested support; needs --resource")
+    ap.add_argument("--board", choices=sorted(boards.TYPES), help="card type of --dry-run (default pulsar2)")
+    ap.add_argument("--clock", default="internal", choices=sorted(pl.Board.CLOCK_SOURCES),
+                    help="sample clock; the outside clock must have the rate given with --rate")
+    ap.add_argument("--clock-tests", action="store_true", help="allow the command clock (other clock sources, experiment)")
     ap.add_argument("--dry-run", action="store_true", help="simulated card (development)")
     ap.add_argument("--log", default=None)
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -1441,23 +1639,34 @@ def main():
     args = argparse.Namespace(dry_run=a.dry_run, log=a.log or ("/dev/null" if a.dry_run else None),
                               resource=a.resource, dsp_dir=a.dsp_dir, verbose=a.verbose, bus_master=True,
                               irq=True, no_finish=False, rate=a.rate, clock="internal", pcm=True, tone=None,
-                              volume=a.volume, monitor=None if a.no_monitor else a.monitor)
+                              volume=a.volume, monitor=None if a.no_monitor else a.monitor,
+                              untested=a.untested, board=a.board)
     b, ok, handles = pl.boot_card(args)
     if not ok or handles is None:
         print("pulsard: card boot failed", file=sys.stderr)
         return 1
+    if a.clock != "internal":
+        r = b.clock_source(a.clock, a.rate)
+        print("pulsard: clock %s, %.0f Hz%s" % (
+            r["source"], r["rate"], " (%s does not run)" % a.clock if r["source"] != a.clock else ""), flush=True)
+        if not r["running"] and not a.dry_run:
+            print("pulsard: the DSPs do not run", file=sys.stderr)
+            return 1
+    names = card_names(b.type)
+    a.socket = a.socket or names[0]
     graph = Graph(b, a.dsp_dir, a.rate, handles)
+    graph.clock_tests = a.clock_tests
     try:
         import pulsar_license as plic
         lic_path = os.environ.get("PULSAR_LICENSE") or "/var/lib/snd-pulsar/license"
         if plic.key_files(lic_path) and getattr(b, "uc_serial", None) is not None:
-            graph.lic = plic.License(lic_path, b.uc_serial, b.uc_info)
-            syms = {k: graph.rack.dsp[plic.UC_DSP].sym(k) for k in ("ucMagicDest", "ucDataOut", "ucBytePosOut", "ucCmdOut")}
-            graph.unlock = plic.unlock_hook(graph.lic, syms)
+            graph.set_licence(plic.License(lic_path, b.uc_serial, b.uc_info))
             print("pulsard: SCOPE licence loaded (%d valid entries)" % sum(1 for e in graph.lic.entries if e.valid),
                   flush=True)
     except Exception as e:
         print("pulsard: licence not loaded: %s" % e, flush=True)
+    if graph.start_bridge():
+        print("pulsard: %d bridge channels each way (PCM device 1)" % len(pl.BRIDGE_PLAY_SLOTS), flush=True)
     if not a.no_midi:
         try:
             graph.midi_dsp = 2
@@ -1471,7 +1680,7 @@ def main():
             graph.devices_dir = os.path.abspath(cand)
             break
     if a.state is None:
-        a.state = "" if a.dry_run else "/var/lib/snd-pulsar/current-project.json"
+        a.state = "" if a.dry_run else names[1]
     if a.state:
         graph.state_file = a.state
         if os.path.exists(a.state):
@@ -1482,7 +1691,7 @@ def main():
                       (len(r["ids"]), ", errors: " + "; ".join(r["errors"]) if r["errors"] else ""), flush=True)
             except (OSError, ValueError, GraphError) as e:
                 print("pulsard: could not restore previous session: %s" % e, flush=True)
-    if not a.dry_run:
+    if not a.dry_run and b.type is boards.PULSAR2:          # saved under the ALSA id of the first card
         subprocess.run(["alsactl", "restore", "Pulsar2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     try:

@@ -34,6 +34,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pulsar_boards as boards  # noqa: E402
 import sc_decode  # noqa: E402
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -76,6 +77,22 @@ class Heap:
 
     def __init__(self, start, size):
         self.head = _Block(start, size)
+
+    def save(self):
+        """The whole state, for restore(): blocks from the head on."""
+        out, b = [], self.head
+        while True:
+            out.append((b.start, b.len, b.use))
+            b = b.next
+            if b is self.head:
+                return out
+
+    def restore(self, state):
+        blocks = [_Block(a, n) for a, n, _ in state]
+        for i, b in enumerate(blocks):
+            b.use = state[i][2]
+            b.prev, b.next = blocks[i - 1], blocks[(i + 1) % len(blocks)]
+        self.head = blocks[0]
 
     def alloc(self, n):
         if n < 1:
@@ -368,8 +385,9 @@ class _LibEntry:
 # ============================================================================ per-DSP linker / chain state
 
 class PlutoDsp:
-    def __init__(self, os_path, dspno, dsp_dir=None):
+    def __init__(self, os_path, dspno, dsp_dir=None, last=5):
         self.dspno = dspno
+        self.last = last                      # number of the last DSP on the board
         self.os_path = os_path
         self.os, _ = sc_decode.load(os_path)
         self.syms = {s.name: s.value for s in self.os.symbols if s.scnum > 0}
@@ -504,6 +522,20 @@ class PlutoDsp:
 
     # ---- allocation, pluto vt+0xa0 FUN_10c3dff0 [C]
     def _allocate(self, mod):
+        """All or nothing: a module that does not fit leaves no reservation behind (nothing was sent to the DSP yet)."""
+        heaps = [(h, h.save()) for h in (self.pm, self.dm)]
+        libs = [(e, dict(e.addr), e.use) for e in self.libtab]
+        try:
+            self._reserve(mod)
+        except Exception:
+            for h, state in heaps:
+                h.restore(state)
+            self.libtab[:] = [e for e, _, _ in libs]
+            for e, addr, use in libs:
+                e.addr, e.use = addr, use
+            raise
+
+    def _reserve(self, mod):
         c = mod.cls
         c.resolve_libs(self.os, self.libraries())
         if c.missing:
@@ -720,7 +752,7 @@ class PlutoDsp:
     def tcb_base_limit(self):
         # The last DSP's block can grow into the unused comm area up to the PC window (0xC300) without
         # moving a neighbour: room for the many capture slots of SCOPE reverbs (docs/pc_delay.md §6) [L].
-        if self.dspno == 5:
+        if self.dspno == self.last:
             return SYNCPC_LIMIT
         return COMM_BASE + TCB_SPAN * (self.dspno + 1)
 
@@ -742,10 +774,12 @@ class PlutoDsp:
 # ============================================================================ board-level helpers
 
 class Rack:
-    """All six DSPs of one Pulsar2 board."""
+    """All DSPs of one board."""
 
-    def __init__(self, dsp_dir=DEFAULT_DSP_DIR, ndsp=6):
-        self.dsp = [PlutoDsp(os.path.join(dsp_dir, "puls2os%d.21k" % d), d, dsp_dir) for d in range(ndsp)]
+    def __init__(self, dsp_dir=DEFAULT_DSP_DIR, board=boards.PULSAR2):
+        self.board = board
+        self.dsp = [PlutoDsp(board.os_image(dsp_dir, d), d, dsp_dir, board.num_dsp - 1)
+                    for d in range(board.num_dsp)]
 
     def load(self, path, dsp, **kw):
         return self.dsp[dsp].load(path, **kw)

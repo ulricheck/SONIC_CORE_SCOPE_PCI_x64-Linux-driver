@@ -163,24 +163,12 @@ void pulsar_delay_restore_entries(struct pulsar_card *chip)
 		delay_write_entries(chip, d);
 }
 
-static unsigned int route_max_slot(struct pulsar_card *chip)
-{
-	const struct pulsar_pcm_route *r = &chip->route;
-	unsigned int c, m = PULSAR_SLOT_FIRST;
-
-	for (c = 0; c < r->play_channels; c++)
-		m = max_t(unsigned int, m, r->play_slot[c]);
-	for (c = 0; c < r->cap_channels; c++)
-		m = max_t(unsigned int, m, r->cap_slot[c]);
-	return m;
-}
-
 /* Move the terminator to max(PCM, delays) + 1 and update the PC-slot count of header words 0/1
  * (rebuild @0x180010960). Growing: new entries first, then the new terminator, then the old one is
  * replaced by its entry. Shrinking: the new terminator first. */
-static void table_extent(struct pulsar_card *chip)
+void pulsar_table_extent(struct pulsar_card *chip)
 {
-	unsigned int maxslot = max(route_max_slot(chip), pulsar_delay_max_slot(chip));
+	unsigned int maxslot = max(pulsar_pcm_max_slot(chip), pulsar_delay_max_slot(chip));
 	unsigned int end = maxslot + 1, old = chip->slot_end, s, n;
 	u32 w0;
 
@@ -205,18 +193,11 @@ static void table_extent(struct pulsar_card *chip)
 
 /* ---- slot ownership --------------------------------------------------------------------------------- */
 
-static bool slot_used(struct pulsar_card *chip, unsigned int s)
+bool pulsar_delay_slot_used(struct pulsar_card *chip, unsigned int s)
 {
-	const struct pulsar_pcm_route *r = &chip->route;
 	struct pulsar_delay *d;
-	unsigned int c, k;
+	unsigned int k;
 
-	for (c = 0; c < r->play_channels; c++)
-		if (r->play_slot[c] == s)
-			return true;
-	for (c = 0; c < r->cap_channels; c++)
-		if (r->cap_slot[c] == s)
-			return true;
 	list_for_each_entry(d, &chip->delays, list) {
 		if (d->write_slot == s)
 			return true;
@@ -225,6 +206,11 @@ static bool slot_used(struct pulsar_card *chip, unsigned int s)
 				return true;
 	}
 	return false;
+}
+
+static bool slot_used(struct pulsar_card *chip, unsigned int s)
+{
+	return pulsar_pcm_slot_used(chip, s) || pulsar_delay_slot_used(chip, s);
 }
 
 static struct pulsar_delay *find_delay(struct pulsar_card *chip, u32 handle)
@@ -363,7 +349,7 @@ int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a)
 		memset_io(chip->iobase + PULSAR_SLOT_WIN(d->tap[k].slot), 0, 0x200);
 	list_add_tail(&d->list, &chip->delays);
 	delay_write_entries(chip, d);
-	table_extent(chip);
+	pulsar_table_extent(chip);
 	err = 0;
 unlock:
 	spin_unlock_irqrestore(&chip->reg_lock, flags);
@@ -388,7 +374,7 @@ static void delay_release(struct pulsar_card *chip, struct pulsar_delay *d)
 	spin_lock_irqsave(&chip->reg_lock, flags);
 	delay_idle_entries(chip, d);
 	list_del(&d->list);
-	table_extent(chip);
+	pulsar_table_extent(chip);
 	spin_unlock_irqrestore(&chip->reg_lock, flags);
 	/* the engine may still prefetch from the rings: wait two blocks before freeing them */
 	synchronize_irq(chip->irq);

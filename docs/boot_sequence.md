@@ -180,6 +180,22 @@ DSP objects are class `sharc` (vtable 0x10c8a4ac, base `ad2106x`). `dsp+8` = ind
 DSP id. `dsp+0x48` = loaded kernel image. Per-board DSP state `board+0x11c+4*dsp`: 0 = reset, 1 = boot stream
 done, 2 = OS running. [C]
 
+### 2.5 Scope class (ScopeRev 1, board id 2, vtable 0x10c885ac) compared with Pulsar2 [C]
+Not listed = same function as Pulsar2, among them the DSP class, uploads, Run (+0x124 only jumps to it),
+plate detection (+0x164, +0x280) and the plate config access. Never run on a card yet.
+
+| slot | Scope | meaning |
+|---|---|---|
+| +0x0f4 | `FUN_10c30f50` | numDSP default 14 |
+| +0x100 | `FUN_10c30fc0` | DSP0 and DSP2: `scopeos%d.21k`; DSP 14: `scopeosr.21k`; `scopeos3.21k` only for a DSP configured as satellite bridge; all others `scopeos.21k` |
+| +0x0ec | `FUN_10c34b90` | Pulsar2 reset, then `FUN_10c2cce0`, which returns at once on the master board |
+| +0x158 | `FUN_10c35a10` | Pulsar2 function, then on every DSP `fifoFulSize` := asyncFifoSize (0x43; 0x23 at 96 kHz) - 10 |
+| +0x224, +0x228 | 2, 2 | uC DSP and Sync Plate DSP |
+| +0x278, +0x27c | | DSP pairs (4,5), (6,7) ... |
+
+`FUN_10c2cce0` on a board that is not the master: clear reg0 bit 0x10, reg8 = 0, step the sample counter with reg2
+bit 1 until reg4 >= 0x200. `FUN_10c44870` starts the clocks of all boards and repeats until their `wclk` agree.
+
 ---------------------------------------------------------------------------------------------------
 ## 3. Boot sequence
 

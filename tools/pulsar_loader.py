@@ -28,6 +28,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pulsar_boards as boards  # noqa: E402
 import sc_decode  # noqa: E402
 
 BAR_LEN = 4 * 1024 * 1024
@@ -37,8 +38,6 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_DSP_DIR = os.environ.get("PULSAR_DSP_DIR") or os.path.join(
     _HERE, "..", "..", "scope_full", "app", "App", "Dsp")
 
-NUM_DSP = 6                  # Pulsar2
-PULSAR2_BOARD_ID = 6         # (BAR[0] >> 8) & 0x1f
 SYNCPC_MEMBASE = 0xC300      # (0x6200 - 128 syncPcChannels) * 2
 SRAM = 0x20000               # dword index of BAR+0x80000
 ACK_BASE = 0x800             # sysmsg ack mailbox: SRAM dword 0x800 + 2*dsp (BAR+0x82000+8n)
@@ -83,16 +82,17 @@ class Bar:
 class SimBar:
     """Fake BAR for --dry-run: the FIFO is always drained and every DSP acks at once."""
 
-    def __init__(self, logfile):
+    def __init__(self, logfile, board=boards.PULSAR2):
         self.path = "<simulated>"
+        self.num_dsp = board.num_dsp
         self.w = [0] * (BAR_LEN // 4)
-        self.w[0] = PULSAR2_BOARD_ID << 8
+        self.w[0] = board.board_id << 8
         self.log = logfile
 
     def rd(self, idx):
         if idx == 2:                       # card FIFO read index == host write index
             return self.w[3]
-        if SRAM + ACK_BASE <= idx < SRAM + ACK_BASE + 2 * NUM_DSP and not (idx & 1):
+        if SRAM + ACK_BASE <= idx < SRAM + ACK_BASE + 2 * self.num_dsp and not (idx & 1):
             return 1                       # sysmsg acknowledged
         return self.w[idx]
 
@@ -101,15 +101,17 @@ class SimBar:
         self.w[idx] = val & 0xFFFFFFFF
 
 
-def find_hwdep():
-    for dev in sorted(glob.glob("/sys/class/sound/hwC*D0")):
+def find_hwdep(sysfs="/sys/class/sound"):
+    """First card of a type that can be booted; other Creamware cards are skipped."""
+    usable = [t.pci_device for t in boards.TYPES.values() if t.hardware]
+    for dev in sorted(glob.glob(os.path.join(sysfs, "hwC*D0"))):
         # hwC<n>D0/device is the ALSA card; walk up to the PCI device
         d = os.path.realpath(os.path.join(dev, "device"))
         while d != "/" and not os.path.exists(os.path.join(d, "vendor")):
             d = os.path.dirname(d)
         try:
-            with open(os.path.join(d, "vendor")) as f:
-                if int(f.read(), 16) == 0x14B5:
+            with open(os.path.join(d, "vendor")) as f, open(os.path.join(d, "device")) as g:
+                if int(f.read(), 16) == 0x14B5 and int(g.read(), 16) in usable:
                     return "/dev/snd/" + os.path.basename(dev)
         except OSError:
             continue
@@ -118,7 +120,7 @@ def find_hwdep():
 
 def open_bar(args):
     if args.dry_run:
-        return SimBar(open(args.log, "w"))
+        return SimBar(open(args.log, "w"), boards.TYPES[getattr(args, "board", None) or "pulsar2"])
     path = args.resource or find_hwdep()
     if not path:
         raise LoaderError("no snd-pulsar hwdep device found; load the module or pass --resource")
@@ -136,9 +138,6 @@ def sim_sleep_ms(ms):
 # --------------------------------------------------------------------------- clock (re_notes/clock_rate.md)
 
 # ---- constants (add near the top)
-UC_DSP = 5                                 # Pulsar2 vt+0x224 FUN_10c314c0
-UC_MBOX = 0x800 + 1 + 2 * UC_DSP           # host SRAM dword 0x80B (BAR+0x8202C)
-UC_DEST = 0x63E00000 | UC_MBOX             # vt+0xa8(0xff, 0x80B, 0, len=1)
 PPLATE_ID = 2                              # backplateID -> PPlate (FUN_10c09d80)
 PPLATE_NBITS_W, PPLATE_NBITS_R = 11, 16    # PPlate vt+0 / vt+4
 COMM_BASE = 0xC080                         # pluto vt+0xf8; TCB block = COMM_BASE + 0x20*dsp
@@ -178,7 +177,7 @@ class ClockMixin:
         t = time.monotonic() + 1.0
         while not (self.reg_rd(0) & 0x20) and time.monotonic() < t:
             self.sleep(2)
-        for _ in range(NUM_DSP + 1):
+        for _ in range(self.type.num_dsp + 1):
             if (self.reg_rd(0) & 0xF) == 1:
                 return True
             self.bit_clr(2, 2); self.bit_set(2, 2); self.sleep(2)
@@ -189,7 +188,7 @@ class ClockMixin:
     def reset_clk(self):
         self.bit_set(0, 2); self.bit_clr(0, 2)
         self.bit_set(2, 2)
-        for d in range(NUM_DSP):                       # FUN_10c222f0 (pluto)
+        for d in range(self.type.num_dsp):                       # FUN_10c222f0 (pluto)
             self.set_value(d, self.syms[d]["wclk"], 1)
             self.set_value(d, self.syms[d]["alastClk"], 0)
 
@@ -249,24 +248,26 @@ class ClockMixin:
         self.plate_set(self.plate_cfg | 0x40)
         self.plate_set(self.plate_cfg & ~0x40)
 
-    # ---- uC query through DSP5 (FUN_10c32b00 / FUN_10c32c50)
+    # ---- uC query through the uC DSP (FUN_10c32b00 / FUN_10c32c50)
     def uc_query(self, cmd):
-        s = self.syms[UC_DSP]
+        dsp = self.type.uc_dsp                         # Pulsar2 vt+0x224 FUN_10c314c0
+        mbox = 0x800 + 1 + 2 * dsp                     # host SRAM dword (Pulsar2: 0x80B, BAR+0x8202C)
+        s = self.syms[dsp]
         if "ucCmdOut" not in s or "ucMagicDest" not in s:
             return None
-        self.bar.wr(SRAM + UC_MBOX, 0xFFFFFFFF)
-        self.set_value(UC_DSP, s["ucMagicDest"], UC_DEST)
-        self.set_value(UC_DSP, s["ucCmdOut"], cmd)
+        self.bar.wr(SRAM + mbox, 0xFFFFFFFF)
+        self.set_value(dsp, s["ucMagicDest"], 0x63E00000 | mbox)   # vt+0xa8(0xff, mbox, 0, len=1)
+        self.set_value(dsp, s["ucCmdOut"], cmd)
         self.sleep(11)
-        return self.bar.rd(SRAM + UC_MBOX)
+        return self.bar.rd(SRAM + mbox)
 
     def tcb_init(self):                                # pluto vt+0x10 / tail of vt+0x6c
-        for d in range(NUM_DSP):
+        for d in range(self.type.num_dsp):
             if not self.sysmsg(d, 0xB, 3, COMM_BASE + 0x20 * d):
                 raise LoaderError("timeout waiting for acknowledge from dsp %d (sysmsg 0xB)" % d)
 
     def chains_init(self):                             # FUN_10c446b0 -> pluto vt+8 FUN_10c3be00
-        for d in range(NUM_DSP):
+        for d in range(self.type.num_dsp):
             self.set_value(d, self.syms[d]["_firstsync"], self.syms[d]["ret_sync"])
             self.set_value(d, self.syms[d]["_firstasync"], 0)
 
@@ -280,6 +281,7 @@ class ClockMixin:
             "n/a" if sn is None else "0x%08x" % sn,
             "n/a" if inf is None else "0x%04x" % ((inf >> 16) & 0xFFFF)))
         bp = self.get_value(0, self.syms[0]["backplateID"]) & 0x3F   # vt+0x164 -> vt+0x280
+        self.plate_id = bp
         print("  backplateID = 0x%02x%s" % (bp, "" if bp == PPLATE_ID else "  (NOT PPlate, cfg may be wrong)"))
         self.plate_rate, self.plate_cfg = -1, 4        # PPlate vt+0x10 FUN_10c08de0
         self.plate_set(0x84)                           # -> stop/realign, write 0x484, startClk
@@ -314,7 +316,10 @@ class ClockMixin:
         # pluto vt+0x6c FUN_10c3c290 per DSP
         fs = FSCALE.get(rate, int(round(rate * 2 ** 32 / 192000.0)) & 0xFFFFFFFF)
         ratio = max(10, min(30, rate // 3125))
-        for d in range(NUM_DSP):
+        if self.type.async_fifo is not None:
+            for d in range(self.type.num_dsp):
+                self.set_value(d, self.syms[d]["fifoFulSize"], self.type.async_fifo)
+        for d in range(self.type.num_dsp):
             self.set_value(d, self.syms[d]["FScale"], fs)
             self.set_value(d, self.syms[d]["asRatio"], ratio)
             if not self.sysmsg(d, 0xB, 3, COMM_BASE + 0x20 * d):
@@ -327,21 +332,85 @@ class ClockMixin:
             " HAVARIE(0x100)" if st & 0x100 else ""))
         return st
 
+    # ---- following another clock
+    # "word": plate word 3, the word clock input of the Sync Plate. Measured on two cards joined by the bus cable: both
+    #         run with it, also the one without the Sync Plate.
+    # "bus":  the same clock without the plate, as Sim2k does with its option directExtClk (FUN_10c30310): reg5 bit
+    #         0x1000, plate word (cfg & ~0xB) | 0x84. Measured: same rate as "word".
+    # Plate words 1, 5 and 7 gave no usable clock there (12 to 38 kHz, no lock).
+    CLOCK_SOURCES = {"internal": (None, False), "word": (0x03, False), "bus": (0x84, True)}
+
+    def clock_runs(self):
+        """True when the sample counter of every DSP moves."""
+        for d in range(self.type.num_dsp):
+            a = self.get_value(d, self.syms[d]["wclk"])
+            t = time.monotonic() + 0.1
+            while self.get_value(d, self.syms[d]["wclk"]) == a:
+                if time.monotonic() > t:
+                    return False
+        return True
+
+    def count_clock(self):
+        return count_rate(self.bar)
+
+    def clock_source(self, source, rate):
+        """Take the sample clock from `source`. Goes back to the card's own clock when the DSPs do not run with it.
+        Returns {source, running, rate, status}, after a failure also {tried, tried_rate, tried_status}."""
+        if source not in self.CLOCK_SOURCES:
+            raise LoaderError("clock source must be one of " + ", ".join(self.CLOCK_SOURCES))
+        res = self._switch_clock(source, rate)
+        if res["running"] or source == "internal":
+            return res
+        return dict(self._switch_clock("internal", rate), tried=source, tried_rate=res["rate"],
+                    tried_status=res["status"])
+
+    def _switch_clock(self, source, rate):
+        """No set_rate here: its messages stopped the DSPs of running cards. The DSP system keeps its rate."""
+        code, direct = self.CLOCK_SOURCES[source]
+        if code is None:
+            code = RATE_BITS[rate]
+        try:
+            self.stop_clk_sync(); self.sleep(2)
+            (self.bit_set if direct else self.bit_clr)(5, 0x1000)
+            self.write_audio_cfg(code | 0x400)
+            self.plate_cfg = code
+            self.sleep(300)                            # time to lock
+            self.start_clk()
+            self.resync_clock()
+        except LoaderError as e:                       # the DSPs do not take messages: not running
+            print("clock: %s: %s" % (source, e), flush=True)
+            return dict(self._clock_state(source), running=False)
+        return self._clock_state(source)
+
+    def _clock_state(self, source):
+        try:
+            running = self.clock_runs()
+        except LoaderError:
+            running = False
+        return {"source": source, "running": running, "rate": round(self.count_clock(), 1),
+                "status": self.read_audio_cfg()}
+
 
 # --------------------------------------------------------------------------- board
 
 class Board(ClockMixin):
-    def __init__(self, bar, verbose=False, dry_run=False):
+    def __init__(self, bar, verbose=False, dry_run=False, untested=False):
+        raw = bar.rd(0)
+        self.type = boards.from_raw_id(raw)
+        if self.type is None:
+            raise LoaderError("board id %d is not supported" % ((raw >> 8) & 0x1F))
+        if not (dry_run or untested or self.type.hardware):
+            raise LoaderError("%s cards work in simulation only: their boot sequence is untested" % self.type.title)
         self.bar = bar
         self.verbose = verbose
         self.dry_run = dry_run
         self.shadow = [0] * 10          # board+0xf4: u16 shadow of control regs 0..9
         self.fifo_wr = 0                # kernel ring state (IOCTL 0x1d20ac)
-        self.state = [0] * NUM_DSP      # board+0x11c: 0 = reset, 1 = booting, 2 = OS running
+        self.state = [0] * self.type.num_dsp      # board+0x11c: 0 = reset, 1 = booting, 2 = OS running
         self.msgbuf = []                # board+0x19c, max 0x3e dwords
         self.force_wrap = False         # board+0xac0
         self.sleep = (lambda ms: None) if dry_run else sim_sleep_ms
-        self.sysmsg_addr = [None] * NUM_DSP   # OS symbol sysMsg per DSP
+        self.sysmsg_addr = [None] * self.type.num_dsp   # OS symbol sysMsg per DSP
         self.syms = {}
         self.kernel_fifo = False            # True once the kernel owns the command FIFO (after set_controls)
 
@@ -551,9 +620,6 @@ class Board(ClockMixin):
 
     def open_init(self):
         """FUN_10c21a50."""
-        bid = (self.reg_rd(0) >> 8) & 0x1F
-        if bid != PULSAR2_BOARD_ID:
-            raise LoaderError("board id %d, expected %d (Pulsar2)" % (bid, PULSAR2_BOARD_ID))
         for k in range(0x400):
             self.bar.wr(SRAM + k, 0)
         for i, v in ((0, 0x2E), (1, 0), (2, 0), (3, 0), (4, 0x14), (5, 4), (6, 0x14), (8, 0)):
@@ -575,7 +641,7 @@ class Board(ClockMixin):
             self.fifo_init(self.reg_rd(2))
             if k == 0:
                 self.send_msg(((0 | 0x10) << 21) | 0, [0])
-        self.state = [0] * NUM_DSP
+        self.state = [0] * self.type.num_dsp
         self.bit_set(0, 4)
         self.bit_clr(0, 4)
 
@@ -602,7 +668,7 @@ class Board(ClockMixin):
             if s.space == "PM":
                 o = at("loadPX1")
                 if o is not None:                       # FUN_10c2d260
-                    data[o + 3] = 0x0A if dsp == NUM_DSP - 1 else 0x08
+                    data[o + 3] = 0x0A if dsp == self.type.num_dsp - 1 else 0x08
                 o = at("call_serCommSetDMA")
                 if o is not None:                       # FUN_10c2d2e0 (no satellites)
                     data[o] = data[o + 1] = 0
@@ -632,7 +698,7 @@ class Board(ClockMixin):
 
     def run(self, bus_master=False):
         """FUN_10c32f80 up to the dspID round-trip."""
-        for dsp in range(NUM_DSP):                     # FUN_10c20990 -> FUN_10c3aa50 (no seg_stak)
+        for dsp in range(self.type.num_dsp):                     # FUN_10c20990 -> FUN_10c3aa50 (no seg_stak)
             self.upload_data(dsp, [1], DM_START + DM_SIZE - 1)
             self.state[dsp] = 2
         self.sleep(10)                                 # vt+0x21c FUN_10c30a20
@@ -662,6 +728,7 @@ class Board(ClockMixin):
 def cmd_info(args):
     bar = open_bar(args)
     raw = bar.rd(0)
+    t = boards.from_raw_id(raw)
     print("BAR access : %s" % bar.path)
     print("board id   : 0x%08x  (id %d, hwRev %d)" % (raw, (raw >> 8) & 0x1F, (raw >> 13) & 7))
     for i in (0, 2, 4):
@@ -670,7 +737,19 @@ def cmd_info(args):
     print("SRAM[0..1] : 0x%08x 0x%08x" % (bar.rd(SRAM), bar.rd(SRAM + 1)))
     print("ack mbox   : " + " ".join("%08x/%08x" % (bar.rd(SRAM + ACK_BASE + 2 * d),
                                                     bar.rd(SRAM + ACK_BASE + 2 * d + 1))
-                                         for d in range(NUM_DSP)))
+                                         for d in range(t.num_dsp if t else 16)))
+
+
+def count_rate(bar, seconds=1.0):
+    """Sample clock in Hz from BAR+0x10, a 15 bit counter: read often enough to see every wrap."""
+    t0, last, total = time.monotonic(), bar.rd(4), 0
+    t = t0
+    while t - t0 < seconds:
+        time.sleep(0.02)
+        now, t = bar.rd(4), time.monotonic()
+        total += (now - last) & 0x7FFF
+        last = now
+    return total / (t - t0)
 
 
 def cmd_diag(args):
@@ -689,14 +768,10 @@ def cmd_diag(args):
     print("reg0       : 0x%08x  -> communication %s (low bits seen: %s)"
           % (r0, where, " ".join("%02x" % v for v in sorted(seen))))
     print("fifo rd    : 0x%03x" % (bar.rd(2) & 0x3FF))
-    c0 = bar.rd(4)
-    t0 = time.monotonic()
     snap0 = [bar.rd(SRAM + k) for k in range(0x1000)]
-    time.sleep(1.0)
-    c1 = bar.rd(4)
-    dt = time.monotonic() - t0
+    rate = count_rate(bar)
     snap1 = [bar.rd(SRAM + k) for k in range(0x1000)]
-    print("sample cnt : 0x%08x -> 0x%08x  (%.0f Hz)" % (c0, c1, ((c1 - c0) & 0xFFFFFFFF) / dt))
+    print("sample clk : %.0f Hz" % rate)
     nz = [k for k in range(0x1000) if snap1[k]]
     print("SRAM 0x80000..0x83fff: %d non-zero dwords" % len(nz))
     for k in nz[:48]:
@@ -719,25 +794,29 @@ def cmd_dump(args):
     print("dumped regs + SRAM to %s" % out)
 
 
-def cmd_peek(args):
-    """GetValue on DSPs that are already running (after a successful boot)."""
-    bar = open_bar(args)
-    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run)
+def cmd_peek(args, bar=None):
+    """GetValue on DSPs that are already running (after a successful boot or probe). Resets nothing."""
+    bar = bar or open_bar(args)
+    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run, untested=bool(args.resource))
     b.fifo_init(bar.rd(3))                 # continue from the card's current write index
-    b.state = [2] * NUM_DSP
+    b.state = [2] * b.type.num_dsp
     allsyms = {}
-    for dsp in range(NUM_DSP):
-        obj, _ = sc_decode.load(os.path.join(args.dsp_dir, "puls2os%d.21k" % dsp))
+    for dsp in range(b.type.num_dsp):
+        obj, _ = sc_decode.load(b.type.os_image(args.dsp_dir, dsp))
         allsyms[dsp] = {s.name: s.value for s in obj.symbols if s.scnum > 0}
         b.sysmsg_addr[dsp] = allsyms[dsp]["sysMsg"]
+    bad = 0
     for rep in range(args.repeat):
         if rep:
             time.sleep(1.0)
             print("--- %d s later" % rep)
-        _peek_once(b, args, allsyms)
+        bad += _peek_once(b, args, allsyms)
+    return 1 if bad else 0
 
 
 def _peek_once(b, args, allsyms):
+    """Prints every value; a DSP that does not answer is reported and skipped. Returns the number of those."""
+    bad = 0
     for dsp in args.dsp:
         syms = allsyms[dsp]
         for name in args.sym:
@@ -750,7 +829,13 @@ def _peek_once(b, args, allsyms):
             if addr is None:
                 print("DSP%d: %-14s (no such symbol)" % (dsp, name))
                 continue
-            print("DSP%d: %-14s @0x%05x = 0x%08x" % (dsp, name, addr, b.get_value(dsp, addr)))
+            try:
+                print("DSP%d: %-14s @0x%05x = 0x%08x" % (dsp, name, addr, b.get_value(dsp, addr)))
+            except LoaderError as e:
+                print("DSP%d: %-14s %s" % (dsp, name, e))
+                bad += 1
+                break
+    return bad
 
 
 def cmd_clock(args):
@@ -758,8 +843,8 @@ def cmd_clock(args):
     bar = open_bar(args)
     b = Board(bar, dry_run=args.dry_run)
     b.fifo_init(bar.rd(3))
-    b.state = [2] * NUM_DSP
-    obj, _ = sc_decode.load(os.path.join(args.dsp_dir, "puls2os0.21k"))
+    b.state = [2] * b.type.num_dsp
+    obj, _ = sc_decode.load(b.type.os_image(args.dsp_dir, 0))
     syms = {s.name: s.value for s in obj.symbols if s.scnum > 0}
     b.sysmsg_addr[0] = syms["sysMsg"]
     samples = []
@@ -777,7 +862,7 @@ def cmd_clock(args):
 def play_tone(b, dsp_dir, freq, rate, volume_db=-30.0):
     """Audible test (docs/io_format.md 5.3): P2_AINIT on DSP0; CSineR4 -> LINVOL -> P2_ANO L/R on DSP1."""
     import pulsar_modules as pm
-    rack = pm.Rack(dsp_dir)
+    rack = pm.Rack(dsp_dir, b.type)
     _, ops = rack.load(os.path.join(dsp_dir, "P2_AINIT.dsp"), 0)       # pulls in PINIT.ol (codec init)
     ano, o = rack.load(os.path.join(dsp_dir, "P2_ANO.dsp"), 1)         # pulls in P2_IO.ol (SPORT0)
     ops += o
@@ -813,6 +898,25 @@ def set_route(bar, rate, block, play_slots=(), cap_slots=()):
         fcntl.ioctl(bar.fd, req, buf)
 
 
+BRIDGE_PLAY_SLOTS = tuple(range(0x182, 0x192))   # channels of the second PCM device, behind the stereo pair
+
+
+def bridge_ioctl(play_slots, cap_slots):
+    """PULSAR_IOCTL_SET_BRIDGE: request number and struct pulsar_bridge_route. Capture slot 0: nothing connected."""
+    n = len(BRIDGE_PLAY_SLOTS)
+    ps = list(play_slots) + [0] * (n - len(play_slots))
+    cs = list(cap_slots) + [0] * (n - len(cap_slots))
+    buf = struct.pack("<II%dH%dHI" % (n, n), len(play_slots), len(cap_slots), *ps, *cs, 0)
+    return (1 << 30) | (len(buf) << 16) | (ord("P") << 8) | 0x05, buf
+
+
+def set_bridge(bar, play_slots, cap_slots):
+    import fcntl
+    req, buf = bridge_ioctl(play_slots, cap_slots)
+    if isinstance(bar, Bar):
+        fcntl.ioctl(bar.fd, req, buf)
+
+
 def set_controls(bar, controls):
     """PULSAR_IOCTL_SET_CONTROLS: controls = [(name, dsp, [addrL, addrR], init_db), ...]."""
     import fcntl
@@ -840,7 +944,12 @@ def setup_pcm(b, dsp_dir, rate, volume_db=-30.0, block=1024, monitor_db=None, ra
          ANI -> LINVOL (monitor_db + 6) --/
     """
     import pulsar_modules as pm
-    rack = rack or pm.Rack(dsp_dir)
+    # An idle slot repeats its 128 word window. It holds random data after power-on (nearly full scale) and
+    # snd-pulsar only clears it when the first stream is prepared.
+    for slot in PLAY_SLOTS:
+        for k in range(0x80):
+            b.bar.wr(SRAM + 0x80 * slot + k, 0)
+    rack = rack or pm.Rack(dsp_dir, b.type)
     mod = lambda name, dsp=1: rack.load(os.path.join(dsp_dir, name), dsp)
     ainit, ops = mod("P2_AINIT.dsp", 0)
     ano, o = mod("P2_ANO.dsp")
@@ -947,25 +1056,54 @@ def cmd_counter(args):
               % (info1[3] - info0[3], dt, (info1[3] - info0[3]) / dt, info1[4]))
 
 
+def cmd_probe(args, bar=None):
+    """First contact with a card: start the DSPs, read their numbers and the I/O plate id, stop there.
+    No plate config, no interrupts, no bus master. Resets the card and works on untested types too."""
+    if not args.resource:
+        raise LoaderError("probe resets the card: name it with --resource")
+    b = Board(bar or open_bar(args), verbose=args.verbose, dry_run=args.dry_run, untested=True)
+    n = b.type.num_dsp
+    print("%s: starting %d DSPs" % (b.type.title, n))
+    b.open_init()
+    b.reset()
+    b.syms = {d: b.load_kernel(d, b.type.os_image(args.dsp_dir, d)) for d in range(n)}
+    b.run()
+    good = 0
+    for d in range(n):
+        try:
+            v = b.get_value(d, b.syms[d]["dspID"]) & 0xFF
+            good += v == d
+            print("  DSP%d: %s" % (d, "ok" if v == d else "answers as DSP%d" % v))
+        except LoaderError as e:
+            print("  DSP%d: %s" % (d, e))
+    print("%d of %d DSPs answer correctly" % (good, n))
+    if good < n:
+        return 1
+    plate = b.get_value(0, b.syms[0]["backplateID"]) & 0x3F
+    print("I/O plate 0x%02x: %s" % (plate, boards.PLATES.get(plate, "not supported yet")))
+    return 0
+
+
 def boot_card(args, bar=None):
-    """Reset, load the six OS images, run, check every DSP, then clock/rate (and the --pcm/--tone graph).
+    """Reset, load the OS image of every DSP, run, check every DSP, then clock/rate (and the --pcm/--tone graph).
     Returns (board, ok, graph) where graph is setup_pcm()'s handle dict or None."""
     bar = bar or open_bar(args)
-    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run)
+    b = Board(bar, verbose=args.verbose, dry_run=args.dry_run,
+              untested=bool(args.resource and getattr(args, "untested", False)))
     print("[1/5] open/init registers")
     b.open_init()
     print("[2/5] reset DSPs")
     b.reset()
     syms = {}
     print("[3/5] load DSP OS images")
-    for dsp in range(NUM_DSP):
-        path = os.path.join(args.dsp_dir, "puls2os%d.21k" % dsp)
+    for dsp in range(b.type.num_dsp):
+        path = b.type.os_image(args.dsp_dir, dsp)
         syms[dsp] = b.load_kernel(dsp, path)
     print("[4/5] run")
     b.run(bus_master=args.bus_master)
     print("[5/5] GetValue(dspID) round-trip")
     ok, graph = True, None
-    for dsp in range(NUM_DSP):
+    for dsp in range(b.type.num_dsp):
         try:
             v = b.get_value(dsp, syms[dsp]["dspID"])
             print("  DSP%d: dspID -> 0x%08x %s" % (dsp, v, "OK" if (v & 0xFF) == dsp else "(unexpected)"))
@@ -978,6 +1116,9 @@ def boot_card(args, bar=None):
         b.finish_run(irq=args.irq, rate=44100)
         if args.rate != 44100 or args.clock != "internal":
             b.set_rate(args.rate, args.clock)
+        if (args.pcm or args.tone) and not (args.dry_run or b.type.hardware) and b.plate_id not in boards.P_PLATES:
+            raise LoaderError("no audio graph for I/O plate 0x%02x (%s)"
+                              % (b.plate_id, boards.PLATES.get(b.plate_id, "unknown")))
         if args.pcm:
             if not (args.irq and args.bus_master):
                 raise LoaderError("--pcm needs --irq and --bus-master")
@@ -1000,7 +1141,7 @@ def cmd_boot(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("info", "diag", "dump", "peek", "clock", "plate", "counter", "boot"))
+    ap.add_argument("command", choices=("info", "diag", "dump", "peek", "clock", "plate", "counter", "probe", "boot"))
     ap.add_argument("--resource", help="mmap this file instead of the hwdep device "
                                        "(e.g. /sys/bus/pci/devices/0000:06:01.0/resource0)")
     ap.add_argument("--dsp-dir", default=DEFAULT_DSP_DIR)
@@ -1010,6 +1151,7 @@ def main():
     ap.add_argument("--cfg", type=lambda x: int(x, 0), default=0x404, help="plate: cfg word (default 0x404)")
     ap.add_argument("--repeat", type=int, default=1, help="peek: read N times, 1 s apart")
     ap.add_argument("--dry-run", action="store_true", help="simulate against a fake BAR")
+    ap.add_argument("--board", choices=sorted(boards.TYPES), help="simulated card type (default pulsar2)")
     ap.add_argument("--log", help="log every BAR write to this file (default for --dry-run: bar_writes.log)")
     ap.add_argument("--rate", type=int, default=44100, choices=(32000, 44100, 48000))
     ap.add_argument("--clock", default="internal", choices=("internal", "external"))
@@ -1018,6 +1160,8 @@ def main():
     ap.add_argument("--pcm", action="store_true", help="after boot, build the PC playback graph and set the ALSA route")
     ap.add_argument("--tone", type=float, help="after boot, play a full-scale sine of this frequency on analog out 1/2")
     ap.add_argument("--irq", action="store_true", help="reg1 = 0x11 (block IRQ); needs the snd-pulsar ISR")
+    ap.add_argument("--untested", action="store_true",
+                    help="boot: allow a card type that was only simulated so far; needs --resource")
     ap.add_argument("--no-finish", action="store_true", help="stop after the dspID round-trip")
     ap.add_argument("--bus-master", action="store_true",
                     help="enable PCI bus-master (reg0 bit 0x80) like Windows; off by default "
@@ -1027,7 +1171,7 @@ def main():
     if args.dry_run and not args.log:
         args.log = "bar_writes.log"
     try:
-        return {"info": cmd_info, "diag": cmd_diag, "dump": cmd_dump, "peek": cmd_peek, "clock": cmd_clock, "plate": cmd_plate, "counter": cmd_counter, "boot": cmd_boot}[args.command](args) or 0
+        return {"info": cmd_info, "diag": cmd_diag, "dump": cmd_dump, "peek": cmd_peek, "clock": cmd_clock, "plate": cmd_plate, "counter": cmd_counter, "probe": cmd_probe, "boot": cmd_boot}[args.command](args) or 0
     except LoaderError as e:
         print("error: %s" % e, file=sys.stderr)
         return 1

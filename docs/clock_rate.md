@@ -23,7 +23,8 @@ image defaults).
    bit-banged through reg5. Windows writes that word in two places only:
    (a) in Run, through the backplate's default config (vt+0x10); (b) whenever the SCOPE "pulsar_cfg" device module or
    SimCall 0x1f calls board vt+0x290.
-   **Our loader never writes it, which is the most likely reason the clock runs at a non-standard 11634 Hz.** [L]
+   Our loader did not write it at first. (The "11634 Hz" measured then was a misreading: BAR+0x10 is a 15 bit counter,
+   and 44402 steps in a good second show up as 44402 - 32768 = 11634. The clock already ran at 44.1 kHz.)
 2. `backplateID = 2` selects **PPlate** (`FUN_10c09d80(board, 2)`, vt 0x10c8209c) [C]. That plate has:
    **11 bits written** (vt+0 `FUN_10c094b0` = 0xB), **16 bits read** (vt+4 `FUN_10c09780` = 0x10), and its "set" function is
    `FUN_10c094c0`, which **always ORs in 0x400**. This is not the 0x2000 that `PulsarPlate`/`PulsarPlusPlate` use, so the
@@ -328,6 +329,8 @@ For 48 kHz (later, e.g. from the panel): PPlate.set(0x02) → stop/realign, writ
 with FScale 0x40000000 and asRatio 15.
 
 ### Why 11634 Hz now [L/?]
+> **Resolved:** a misreading of the 15 bit counter at BAR+0x10, see section 0. The theories below are not needed.
+
 Our loader starts the clock but never writes the plate config (Windows writes 0x484 in Run). The plate logic therefore runs
 with its power-up/undefined divider. The first thing to try is the Run-tail write of 0x484. After it, `diag` should show
 ~44100 Hz at BAR+0x10. If it still does not, check that `readAudioCfg()` bit 0x100 (havarie) is clear and do the
