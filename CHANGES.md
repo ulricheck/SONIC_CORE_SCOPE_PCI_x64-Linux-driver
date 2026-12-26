@@ -1,0 +1,58 @@
+# Changes of this fork
+
+Everything on branch `integration` that is not in upstream `main` (ff06f21, version 0.6.1). Kept for the pull request. Each
+part also has a branch of its own; the commit messages hold the reasons.
+**Tested on:** *card* = measured on real hardware, *in use* = ran on a card, the change itself was not measured there,
+*simulated* = `--dry-run` or a fake card only. Cards: Pulsar II (6 DSPs), SCOPE SP (14 DSPs, Sync Plate), Debian 13.
+
+When you add something: one entry here, with the branch, the reason and how it was tested.
+
+## Unreleased
+
+### Fixed
+
+|What was wrong|Change|Branch, commit|Tested|
+|---|---|---|---|
+|Set a value, connect, set a value again: the input stayed on the old wire while `status` showed the value|`Rack.set_in_pad` links the input again|fix/value-after-cable ae989c7|Fault seen on the card. Fix in use|
+|The first reader on another DSP froze the readers on the source's own DSP|They are linked to the new slot|fix/local-readers d7b9bd9|Fault recorded on the card. Fix in use|
+|Async wires between DSPs were never taken back, the source kept writing to memory that was free again|Undone on disconnect, relink and unload|fix/async-export-cleanup faae71f, contains ae989c7|Simulated. **Not tried on a card:** a card hung once with async wires between DSPs, cause not proven|
+|pulsard grew from 51 to 272 MB in 24,000 edits|Symbols go with their module|fix/symbol-leak b087d30|Growth measured with 0.6.1. Fix in use, growth not measured again|
+|Noise near full scale (before the volume) from power-on to the first playback|Playback slot windows are cleared before the PCM graph is built|feature/second-card 379e344|Fault found on the SCOPE SP. Fix in use|
+|`diag` read a wrong sample clock|The counter has 15 bits, its wrap is counted|feature/board-types 113d1ee|Card|
+|A module that did not fit left memory reserved|Undone when any part does not fit|feature/midi-devices c4f3fcd|Simulated, in use|
+|The GUI failed with more than 6 DSPs, its keyboard always played the Pulsar II|Load bars from `status`, MIDI client of the window's card|feature/gui-boards e6761b8|Simulated. Window opened on the SCOPE SP by the owner, no sound|
+
+### Added
+
+|Feature|Branch, commits|Tested|
+|---|---|---|
+|`load` with `voices` for single modules; voices count in the DSP load|feature/load-voices b5c2def|Card: four voices, a fifth key takes one|
+|Table of board types, the 14 DSP Scope card, `probe` as a careful first start, `--untested`|feature/board-types af4d8e3 to 113d1ee|Card: SCOPE SP boots, analog and ADAT work|
+|A daemon for each card: own socket, saved rack, MIDI client. `--board` for the simulation|feature/second-card cb95ae7|Card: both at once|
+|Sample clock from the word clock input or through the bus cable, `--clock word`|feature/clock-source 6fa6ea6 to f1832c9|Card: both cards follow a 44.1 kHz word clock. **Way back to the own clock: simulated**|
+|SCOPE devices with a note input, `voices`, licence checked as before. Each on one DSP|feature/midi-devices 438664f, b084d89|Card: EZSynth and miniscope, pitch, bend, release|
+|MIDI input on every DSP that has a synth, `midi_any_dsp` in `status`|feature/midi-devices e60d8d1|Card: twelve synths on seven DSPs|
+|Second PCM device "Pulsar2 DSP Bridge": 16 channels each way between a program and any DSP, nodes `bridge_play` and `bridge_rec`, `PULSAR_IOCTL_SET_BRIDGE`|feature/bridge-pcm 9e8f622|**Simulated:** the kernel code runs as a program against a fake card (`tests/kernel/run.sh`)|
+
+### Compatibility
+
+- The register writes of a Pulsar II boot are unchanged up to feature/board-types (compared in simulation). After it: the slot windows are cleared, and the route of the bridge is set.
+- New ioctl, no existing one changed. New daemon with an old module: runs without the bridge.
+- A Scope card is not started without `--untested`.
+- Controllers do not work in SCOPE synths: M_C_IO7 needs messages of a SCOPE host and is left out.
+
+### Tests
+
+`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
+
+### Before the pull request
+
+- [ ] Measure the bridge on the card, channels in step, delay, long run
+- [ ] Way back to the own clock on the card
+- [ ] Decide on the async cleanup: only with a spare card start and permission
+- [ ] README.md and README.it.md for the new user-visible features
+- [ ] Take `--clock-tests` out, or say clearly that it is an experiment
+- [ ] Merge upstream `main`, run all tests again
+- [ ] Ask the author: one package or single pull requests in the order of the branches
+
+Not part of it: branch `package`, our own Debian version 0.6.1+vosN with another maintainer.
