@@ -151,6 +151,7 @@ void pulsar_delay_init(struct pulsar_card *chip);
 int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a);
 int pulsar_delay_free(struct pulsar_card *chip, u32 handle);
 int pulsar_delay_param(struct pulsar_card *chip, const struct pulsar_delay_param *p);
+int pulsar_delay_read(struct pulsar_card *chip, struct pulsar_delay_read *r);
 void pulsar_delay_free_all(struct pulsar_card *chip);
 void pulsar_delay_interrupt(struct pulsar_card *chip);
 unsigned int pulsar_delay_max_slot(struct pulsar_card *chip);

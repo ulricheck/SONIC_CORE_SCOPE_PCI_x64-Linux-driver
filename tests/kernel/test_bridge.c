@@ -150,6 +150,46 @@ int main(void)
 	samples(3);
 	CHECK(dsp_in[0x191] >> 16 == 16);
 
+	/* recording: the card writes what a DSP sends into a ring, sample by sample, without gaps */
+	{
+		static u32 got[0x8000];
+		struct pulsar_delay_alloc a = {.kind = PULSAR_DELAY_RECORD, .write_slot = 0x61};
+		struct pulsar_delay_read q = {0};
+		u32 last, wrong = 0, seen = 0;
+
+		a.ntaps = 1; CHECK(pulsar_delay_alloc(chip, &a) == -EINVAL);          /* it plays nothing back */
+		a.ntaps = 0; a.write_slot = 0x70; CHECK(pulsar_delay_alloc(chip, &a) == -EBUSY);   /* the bridge has it */
+		a.write_slot = 0x61;
+		CHECK(!pulsar_delay_alloc(chip, &a) && a.handle && header_count() == 18);
+		d.write_slot = 0x61; CHECK(pulsar_delay_alloc(chip, &d) == -EBUSY); d.write_slot = 0x60;
+		CHECK(!pulsar_delay_read(chip, &q) && !(q.end & 63));                 /* only the position */
+		last = q.end;
+		for (i = 0; i < 300; i++) {                                          /* four times round, in uneven steps */
+			for (c = 0; c < 100 + 7 * (i % 90); c++) { dsp_out[0x61] = count * 3; sample(); }
+			q = (struct pulsar_delay_read){0};
+			CHECK(!pulsar_delay_read(chip, &q));
+			CHECK(((count - q.end) & 0x7fff) >= 64 && ((count - q.end) & 0x7fff) < 192);
+			q.handle = a.handle; q.start = last; q.count = (q.end - last) & 0x7fff; q.data = (uintptr_t)got;
+			CHECK(!pulsar_delay_read(chip, &q));
+			for (c = 0; c < (int)q.count; c++) {
+				u32 age = (count - (last + c)) & 0x7fff;             /* written `age` samples ago */
+				if (++seen > 200 && got[c] != (count - age) * 3) wrong++;
+			}
+			last = (last + q.count) & 0x7fff;
+		}
+		CHECK(!wrong && seen > 0x18000);
+		q.count = PULSAR_RECORD_MAX + 1; CHECK(pulsar_delay_read(chip, &q) == -EINVAL);   /* would run into what is written */
+		q.count = 10; q.data = 0; CHECK(pulsar_delay_read(chip, &q) == -EFAULT);
+		q.data = (uintptr_t)got; q.start = 0x8000; CHECK(pulsar_delay_read(chip, &q) == -EINVAL);
+		q.start = 0; q.handle = 999; CHECK(pulsar_delay_read(chip, &q) == -ENOENT);
+		CHECK(!pulsar_delay_alloc(chip, &d));
+		q.handle = d.handle; CHECK(pulsar_delay_read(chip, &q) == -EINVAL);      /* another ring size */
+		CHECK(!pulsar_delay_free(chip, d.handle));
+		{ struct pulsar_bridge_route t = r; t.cap_slot[1] = 0x61; CHECK(pulsar_pcm_set_bridge(chip, &t) == -EBUSY); }
+		CHECK(!pulsar_delay_free(chip, a.handle) && header_count() == 18);
+		samples(500); CHECK(dsp_in[0x191] >> 16 == 16);                       /* the bridge plays on */
+	}
+
 	/* stop: 0 V at every DSP input, at once and for good */
 	snd_pcm_stop(play, SNDRV_PCM_STATE_SETUP);
 	samples(1);
