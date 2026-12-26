@@ -27,6 +27,7 @@ static int pulsar_hwdep_ioctl(struct snd_hwdep *hw, struct file *file,
 	struct pulsar_card *chip = hw->private_data;
 	struct pulsar_info info = {};
 	struct pulsar_pcm_route route;
+	struct pulsar_bridge_route bridge;
 	struct pulsar_controls *ctls;
 	struct pulsar_msg *msg;
 	struct pulsar_delay_alloc dalloc;
@@ -39,6 +40,10 @@ static int pulsar_hwdep_ioctl(struct snd_hwdep *hw, struct file *file,
 		if (copy_from_user(&route, (void __user *)arg, sizeof(route)))
 			return -EFAULT;
 		return pulsar_pcm_set_route(chip, &route);
+	case PULSAR_IOCTL_SET_BRIDGE:
+		if (copy_from_user(&bridge, (void __user *)arg, sizeof(bridge)))
+			return -EFAULT;
+		return pulsar_pcm_set_bridge(chip, &bridge);
 	case PULSAR_IOCTL_SET_CONTROLS:
 		ctls = memdup_user((void __user *)arg, sizeof(*ctls));
 		if (IS_ERR(ctls))
@@ -82,9 +87,10 @@ static int pulsar_hwdep_ioctl(struct snd_hwdep *hw, struct file *file,
 	}
 }
 
-/* the delay lines belong to the process that built the DSP graph (pulsard) */
+/* the delay lines and the bridge belong to the process that built the DSP graph (pulsard) */
 static int pulsar_hwdep_release(struct snd_hwdep *hw, struct file *file)
 {
+	pulsar_pcm_end_bridge(hw->private_data);
 	pulsar_delay_free_all(hw->private_data);
 	return 0;
 }

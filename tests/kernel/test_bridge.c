@@ -1,0 +1,186 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* The PCM code of the driver against a card made of memory:  sh tests/kernel/run.sh */
+#include "../../pulsar_delay.c"
+#include "../../pulsar_pcm.c"
+
+static int failures;
+#define CHECK(x) do { if (!(x)) { failures++; printf("%s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
+
+static struct pulsar_card card, *chip = &card;
+static struct pci_dev pci;
+static struct snd_card snd;
+static u32 dsp_in[0x200], dsp_out[0x200];      /* what the DSPs read from a playback slot, and send on a capture slot */
+static u32 count;
+
+/* One sample of the bus master engine. A window keeps the last 128 words, an idle slot repeats them. */
+static void sample(void)
+{
+	u8 *b = chip->iobase;
+	u32 pos = count & 0xfff, s, e;
+
+	for (s = PULSAR_SLOT_FIRST; (e = readl(b + PULSAR_SLOT_A(s))); s++) {
+		u32 *win = (u32 *)(b + PULSAR_SLOT_WIN(s)) + (pos & 127), *ring;
+
+		if (s >= 0x200) { CHECK(!"the table has an end"); exit(1); }
+		if (s < PULSAR_SLOT_PC_FIRST && !(e & 1))
+			continue;
+		if (e != PULSAR_SLOT_IDLE) {
+			u32 len = e & 2 ? 0x8000 : 0x1000;
+
+			ring = (u32 *)(uintptr_t)(e & ~(u32)0x3fff) + ((count + ((e & 0x3ffc) >> 2)) & (len - 1));
+			if (e & 1) { *ring = dsp_out[s]; continue; }
+			*win = *ring;
+		}
+		dsp_in[s] = *win;
+	}
+	writel(++count, b + PULSAR_REG_SAMPLE_COUNT);
+	if (chip->route.block && !(count % chip->route.block)) {
+		pulsar_pcm_interrupt(chip);
+		pulsar_delay_interrupt(chip);
+	}
+}
+static void samples(int n) { while (n--) sample(); }
+static void to_wrap(void) { do sample(); while (count & 0xfff); samples(1); }
+
+static struct snd_pcm_substream *open_pcm(struct snd_pcm *pcm, int stream, int *err)
+{
+	struct snd_pcm_substream *s = calloc(1, sizeof(*s));
+
+	s->pcm = pcm; s->stream = stream; s->runtime = calloc(1, sizeof(*s->runtime));
+	*err = pcm->ops[stream]->open(s);
+	if (*err) return NULL;
+	CHECK(s->runtime->hw.channels_max * PULSAR_RING_BYTES <= pcm->bytes);
+	s->runtime->dma_area = low_memory(pcm->bytes);
+	s->runtime->dma_addr = (uintptr_t)s->runtime->dma_area;
+	memset(s->runtime->dma_area, 0x55, pcm->bytes);
+	CHECK(!pcm->ops[stream]->hw_params(s, NULL) && !pcm->ops[stream]->prepare(s));
+	return s;
+}
+static void start(struct snd_pcm_substream *s) { spinlock_t *l = &chip->reg_lock; (void)l; s->pcm->ops[s->stream]->trigger(s, SNDRV_PCM_TRIGGER_START); s->state = SNDRV_PCM_STATE_RUNNING; }
+static void close_pcm(struct snd_pcm_substream *s)
+{
+	if (snd_pcm_running(s)) snd_pcm_stop(s, SNDRV_PCM_STATE_SETUP);
+	s->pcm->ops[s->stream]->hw_free(s);
+	memset(s->runtime->dma_area, 0x55, s->pcm->bytes);                  /* somebody else's memory now */
+	s->pcm->ops[s->stream]->close(s);
+}
+static u32 *ring(struct snd_pcm_substream *s, int c) { return (u32 *)s->runtime->dma_area + c * 0x1000; }
+
+static const struct pulsar_pcm_route ROUTE = {.rate = 44100, .block = 1024, .play_slot = {0x180, 0x181}, .cap_slot = {0x52, 0x53}, .play_channels = 2, .cap_channels = 2};
+static struct pulsar_bridge_route bridge16(void)
+{
+	struct pulsar_bridge_route r = {.play_channels = 16, .cap_channels = 16};
+
+	for (int c = 0; c < 16; c++) r.play_slot[c] = 0x182 + c;
+	return r;
+}
+static unsigned int header_count(void) { u32 w = readl(chip->iobase + PULSAR_SLOT_A(0)); return (w >> 25 & 0x1f) | (w >> 17 & 0xe0); }
+
+int main(void)
+{
+	struct pulsar_bridge_route r = bridge16(), bad;
+	struct snd_pcm_substream *play, *cap, *stereo, *again;
+	struct pulsar_delay_alloc d = {.kind = PULSAR_DELAY_4K, .write_slot = 0x60, .ntaps = 1, .delay = {200}};
+	int err, c, i;
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	card.pci = &pci; card.card = &snd; card.iobase = low_memory(4 << 20);
+	writel(0x8400C300, chip->iobase + PULSAR_SLOT_A(0));
+	pulsar_delay_init(chip);
+
+	/* refused */
+	CHECK(pulsar_pcm_set_bridge(chip, &r) == -EINVAL);                    /* no route yet */
+	CHECK(!pulsar_pcm_set_route(chip, &ROUTE) && header_count() == 2);
+	bad = r; bad.play_slot[3] = 0x181; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);   /* the stereo device has it */
+	bad = r; bad.play_slot[3] = 0x182; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);   /* twice */
+	bad = r; bad.play_slot[3] = 0x1ff; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);   /* no room for the end */
+	bad = r; bad.cap_slot[3] = 0x52; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
+	bad = r; bad.cap_slot[3] = bad.cap_slot[9] = 0x70; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
+	bad = r; bad.cap_slot[3] = 0x20; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
+	bad = r; bad.play_channels = 17; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
+	CHECK(!chip->bridge_pcm);
+
+	{ struct pulsar_pcm_route nine = ROUTE; nine.play_channels = 9; CHECK(pulsar_pcm_set_route(chip, &nine) == -EINVAL); }
+	CHECK(bridge_ok(chip, &r));                                           /* so each was refused for its own fault */
+
+	/* the stereo device plays on while the bridge appears */
+	stereo = open_pcm(chip->pcm, SNDRV_PCM_STREAM_PLAYBACK, &err);
+	CHECK(!err);
+	for (i = 0; i < 0x1000; i++) ring(stereo, 0)[i] = i + 1;
+	start(stereo); to_wrap();
+	CHECK(dsp_in[0x180] == 1);
+	CHECK(!pulsar_pcm_set_bridge(chip, &r) && header_count() == 18 && chip->slot_end == 0x192);
+	samples(10);
+	CHECK(dsp_in[0x180] == 11 && readl(chip->iobase + PULSAR_SLOT_A(0x192)) == 0);
+
+	/* sixteen channels to the DSPs, all in the same sample */
+	play = open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_PLAYBACK, &err); CHECK(!err && play->runtime->hw.channels_min == 16);
+	cap = open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_CAPTURE, &err); CHECK(!err);
+	for (c = 0; c < 16; c++) { CHECK(ring(cap, c)[7] == 0); for (i = 0; i < 0x1000; i++) ring(play, c)[i] = (c + 1) << 16 | i; }
+	CHECK(pulsar_pcm_set_route(chip, &ROUTE) == -EBUSY);
+	bad = r; bad.play_slot[0] = 0x1a0; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EBUSY);
+	start(play); start(cap); samples(5);
+	CHECK(dsp_in[0x182] == 0);                                            /* starts at the next wrap */
+	to_wrap(); samples(100);
+	for (c = 0; c < 16; c++) CHECK(dsp_in[0x182 + c] == (u32)((c + 1) << 16 | 100));
+	CHECK(play->pcm->ops[0]->pointer(play) == 101);
+
+	/* from the DSPs, plugged in while it runs */
+	dsp_out[0x70] = 70; dsp_out[0x91] = 91;
+	r.cap_slot[0] = 0x70; r.cap_slot[15] = 0x91;
+	CHECK(!pulsar_pcm_set_bridge(chip, &r));
+	samples(0x1000);
+	CHECK(ring(cap, 0)[5] == 70 && ring(cap, 15)[2000] == 91 && ring(cap, 1)[2000] == 0);
+	/* swapped: nothing gets lost or mixed */
+	r.cap_slot[0] = 0x91; r.cap_slot[15] = 0x70;
+	CHECK(!pulsar_pcm_set_bridge(chip, &r));
+	samples(0x1000);
+	for (i = 0; i < 0x1000; i++) if (ring(cap, 0)[i] != 91 || ring(cap, 15)[i] != 70) break;
+	CHECK(i == 0x1000);
+	/* unplugged: silent, not the last ring again */
+	r.cap_slot[0] = 0;
+	CHECK(!pulsar_pcm_set_bridge(chip, &r) && ring(cap, 0)[9] == 0);
+	ring(cap, 0)[9] = 91;                                                 /* was on its way */
+	samples(2 * 1024 + 1);
+	CHECK(ring(cap, 0)[9] == 0 && ring(cap, 15)[9] == 70);
+
+	/* a delay line takes other slots, the bridge keeps its own when it goes */
+	CHECK(!pulsar_delay_alloc(chip, &d) && d.tap_slot[0] == 0x192 && header_count() == 19);
+	CHECK(!pulsar_delay_free(chip, d.handle) && header_count() == 18);
+	samples(3);
+	CHECK(dsp_in[0x191] >> 16 == 16);
+
+	/* stop: 0 V at every DSP input, at once and for good */
+	snd_pcm_stop(play, SNDRV_PCM_STATE_SETUP);
+	samples(1);
+	for (c = 0; c < 16; c++) CHECK(dsp_in[0x182 + c] == 0);
+	writel(5, chip->iobase + PULSAR_SLOT_WIN(0x182));                     /* was on its way */
+	samples(2 * 1024 + 128);
+	for (i = 0; i < 128; i++) { sample(); if (dsp_in[0x182]) break; }
+	CHECK(i == 128 && dsp_in[0x180] != 0);                                /* the stereo device plays on */
+	play->pcm->ops[0]->prepare(play); start(play); to_wrap(); samples(2 * 1024 + 9);
+	CHECK(dsp_in[0x183] >> 16 == 2);                                      /* started again: not cleared under way */
+
+	/* the program with the DSP graph ends while Rack is still open, and starts again */
+	pulsar_pcm_end_bridge(chip);
+	CHECK(play->state == SNDRV_PCM_STATE_XRUN && cap->state == SNDRV_PCM_STATE_XRUN);
+	samples(1); CHECK(dsp_in[0x182] == 0 && dsp_in[0x180] != 0);
+	open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_PLAYBACK, &err); CHECK(err == -ENODEV);
+	close_pcm(stereo);
+	CHECK(!pulsar_pcm_set_route(chip, &ROUTE));
+	r = bridge16();
+	CHECK(pulsar_pcm_set_bridge(chip, &r) == -EBUSY);                     /* until the old streams are closed */
+	close_pcm(play); close_pcm(cap);
+	samples(5000);
+	CHECK(!pulsar_pcm_set_bridge(chip, &r));
+	again = open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_PLAYBACK, &err); CHECK(!err);
+	ring(again, 4)[0] = 44; start(again); to_wrap(); CHECK(dsp_in[0x186] == 44);
+	/* killed: closed without a word */
+	close_pcm(again); samples(3000);
+	for (i = 0; i < 128; i++) { sample(); if (dsp_in[0x186]) break; }
+	CHECK(i == 128);
+
+	pulsar_pcm_quiesce(chip);
+	printf("%s\n", failures ? "FAILED" : "driver bridge: ok");
+	return failures > 0;
+}

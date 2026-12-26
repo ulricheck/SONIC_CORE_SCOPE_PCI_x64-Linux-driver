@@ -73,6 +73,8 @@
 #define PULSAR_RING_BYTES              (PULSAR_RING_FRAMES * 4)
 #define PULSAR_COUNTER_MASK            (PULSAR_RING_FRAMES - 1)
 
+#define PULSAR_BRIDGE_DEVICE           1                       /* PCM device number */
+
 struct pulsar_stream {
 	struct snd_pcm_substream *substream;
 	const u16 *slots;
@@ -80,6 +82,8 @@ struct pulsar_stream {
 	bool armed;                       /* enable slots at the next ring wrap */
 	bool running;                     /* slots live, periods are being reported */
 	bool live;                        /* slot entries point at our ring */
+	u8 clear;                         /* blocks until the windows (playback) or the rings in clear_mask are zeroed */
+	u32 clear_mask;                   /* capture channels that lost their slot */
 };
 
 struct pulsar_card {
@@ -91,6 +95,13 @@ struct pulsar_card {
 	struct pulsar_stream capture;
 	struct pulsar_pcm_route route;
 	bool route_valid;
+
+	/* second PCM device: channels to and from any DSP */
+	struct snd_pcm *bridge_pcm;
+	struct pulsar_stream bridge_play;
+	struct pulsar_stream bridge_cap;
+	struct pulsar_bridge_route bridge;
+	bool bridge_valid;
 	struct mutex route_mutex;
 
 	/* mixer controls backed by DSP values */
@@ -124,6 +135,10 @@ struct pulsar_card {
 };
 
 int pulsar_pcm_set_route(struct pulsar_card *chip, const struct pulsar_pcm_route *r);
+int pulsar_pcm_set_bridge(struct pulsar_card *chip, const struct pulsar_bridge_route *r);
+void pulsar_pcm_end_bridge(struct pulsar_card *chip);
+unsigned int pulsar_pcm_max_slot(struct pulsar_card *chip);
+bool pulsar_pcm_slot_used(struct pulsar_card *chip, unsigned int s);
 void pulsar_pcm_interrupt(struct pulsar_card *chip);
 void pulsar_pcm_quiesce(struct pulsar_card *chip);
 int pulsar_dsp_set_value(struct pulsar_card *chip, unsigned int dsp, u32 addr, u32 val);
@@ -140,5 +155,7 @@ void pulsar_delay_free_all(struct pulsar_card *chip);
 void pulsar_delay_interrupt(struct pulsar_card *chip);
 unsigned int pulsar_delay_max_slot(struct pulsar_card *chip);
 void pulsar_delay_restore_entries(struct pulsar_card *chip);
+bool pulsar_delay_slot_used(struct pulsar_card *chip, unsigned int s);
+void pulsar_table_extent(struct pulsar_card *chip);
 
 #endif /* _PULSAR_H_ */

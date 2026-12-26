@@ -898,6 +898,25 @@ def set_route(bar, rate, block, play_slots=(), cap_slots=()):
         fcntl.ioctl(bar.fd, req, buf)
 
 
+BRIDGE_PLAY_SLOTS = tuple(range(0x182, 0x192))   # channels of the second PCM device, behind the stereo pair
+
+
+def bridge_ioctl(play_slots, cap_slots):
+    """PULSAR_IOCTL_SET_BRIDGE: request number and struct pulsar_bridge_route. Capture slot 0: nothing connected."""
+    n = len(BRIDGE_PLAY_SLOTS)
+    ps = list(play_slots) + [0] * (n - len(play_slots))
+    cs = list(cap_slots) + [0] * (n - len(cap_slots))
+    buf = struct.pack("<II%dH%dHI" % (n, n), len(play_slots), len(cap_slots), *ps, *cs, 0)
+    return (1 << 30) | (len(buf) << 16) | (ord("P") << 8) | 0x05, buf
+
+
+def set_bridge(bar, play_slots, cap_slots):
+    import fcntl
+    req, buf = bridge_ioctl(play_slots, cap_slots)
+    if isinstance(bar, Bar):
+        fcntl.ioctl(bar.fd, req, buf)
+
+
 def set_controls(bar, controls):
     """PULSAR_IOCTL_SET_CONTROLS: controls = [(name, dsp, [addrL, addrR], init_db), ...]."""
     import fcntl

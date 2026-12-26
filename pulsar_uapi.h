@@ -74,6 +74,25 @@ struct pulsar_msg {
 #define PULSAR_IOCTL_SEND_MSG  _IOW(PULSAR_IOCTL_MAGIC, 0x04, struct pulsar_msg)
 
 /*
+ * A second PCM device (device 1) for programs that work with the DSP graph, e.g. a modular host: channels that
+ * lead to any DSP input and from any DSP sync output, beside the stereo device. Needs a valid route, whose
+ * rate and block it shares. Playback slots 0x180..0x1ff. Capture slots 0x40..0x17f, 0 = nothing connected,
+ * the channel is silent. While a stream is open cap_slot may change, the rest gives EBUSY.
+ * Closing the hwdep device ends the streams, open() fails until the next SET_BRIDGE.
+ */
+#define PULSAR_BRIDGE_CHANNELS 16
+
+struct pulsar_bridge_route {
+	__u32 play_channels;
+	__u32 cap_channels;
+	__u16 play_slot[PULSAR_BRIDGE_CHANNELS];
+	__u16 cap_slot[PULSAR_BRIDGE_CHANNELS];
+	__u32 flags;                              /* reserved, 0 */
+};
+
+#define PULSAR_IOCTL_SET_BRIDGE _IOW(PULSAR_IOCTL_MAGIC, 0x05, struct pulsar_bridge_route)
+
+/*
  * Host-RAM delay lines = SCOPE's "PC delay atoms" (docs/pc_delay.md, kernel side pulsar_delay.c).
  * write_slot: capture slot (A - 0xC000) / 2 of the DSP sync output that feeds the delay's input.
  * tap_slot:   playback slots; the DSP inputs fed by tap k are linked to DM 0xC000 + 2 * tap_slot[k].

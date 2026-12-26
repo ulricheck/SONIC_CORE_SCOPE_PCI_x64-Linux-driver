@@ -32,11 +32,14 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
 The rack is autosaved to /var/lib/snd-pulsar/current-project.json after every change and restored at start.
 
 Outputs are numbered async outputs first, then sync outputs (as the DSP module itself numbers them).
+Nodes "bridge_play" and "bridge_rec" are 16 channels each way of a second PCM device, for programs that work with
+the graph. An output can feed one channel only.
 Node "pc_play" is the audio coming from the PC (ALSA playback, 2 sync outputs); "pc_rec" is the audio going
 to the PC (ALSA capture, fixed to the analog inputs for now).
 """
 
 import argparse
+import errno
 import grp
 import json
 import math
@@ -158,13 +161,18 @@ class Node:
         return [{"index": k, "name": n, "sync": ports[n]["sync"], "midi": ports[n].get("midi", False)}
                 for k, n in enumerate(names)]
 
+    def _channels(self):
+        return [{"index": i, "name": str(i + 1), "sync": True} for i in range(len(pl.BRIDGE_PLAY_SLOTS))]
+
     def inputs(self):
         if self.kind == "device":
             return self._ports("in")
         if self.kind == "pc_delay":
             return self.pcd.inputs()
-        if self.kind == "pc_play":
+        if self.kind in ("pc_play", "bridge_play"):
             return []
+        if self.kind == "bridge_rec":
+            return self._channels()
         if self.kind == "pc_rec":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
         return [{"index": p.num, "name": p.short, "long": p.long, "sync": p.sync, "type": p.type,
@@ -177,8 +185,10 @@ class Node:
             return self.pcd.outputs()
         if self.kind == "pc_play":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
-        if self.kind == "pc_rec":
+        if self.kind in ("pc_rec", "bridge_rec"):
             return []
+        if self.kind == "bridge_play":
+            return self._channels()
         outs = [p for p in self.mod.cls.pads if p.kind == "async_out"] + \
                [p for p in self.mod.cls.pads if p.kind == "sync_out"]
         return [{"index": k, "name": p.short, "long": p.long, "sync": p.sync} for k, p in enumerate(outs)]
@@ -249,6 +259,7 @@ class Graph:
                 self.wires[(ano, ch)] = (pc, 0)
             self.wires[("pc_rec", ch)] = (ani, ch)
         self.default_wires = dict(self.wires)
+        self.pc_rec_slots = set(h["cap_slots"])               # of the stereo device
         self.gui = {}                                        # opaque GUI data (layout), kept in projects
         self.state_file = None                               # autosave target (set by main)
         self.host_words = pdl.HostWords()                    # BAR dwords for DSP async -> host delay times
@@ -417,7 +428,7 @@ class Graph:
     def _src_ep(self, src, out, depth=0):
         """Real source (node id, output) of output `out` of node `src`, or None (silence)."""
         n = self.node(src)
-        if n.kind in ("pc_play", "module", "pc_delay"):
+        if n.kind in ("pc_play", "bridge_play", "module", "pc_delay"):
             if out >= len(n.outputs()):
                 raise GraphError("%s has no output %d" % (src, out))
             return (src, out)
@@ -442,7 +453,7 @@ class Graph:
 
     def _dst_eps(self, dst, inp):
         n = self.node(dst)
-        if n.kind in ("module", "pc_delay"):
+        if n.kind in ("module", "pc_delay", "bridge_rec"):
             if inp >= len(n.inputs()):
                 raise GraphError("%s has no input %d" % (dst, inp))
             return [(dst, inp)]
@@ -460,6 +471,9 @@ class Graph:
         if dn.kind == "pc_delay":
             self._link_pc_delay(ep, dnid, i)
             return
+        if dn.kind == "bridge_rec":
+            self._link_bridge(ep, i)
+            return
         if ep is None:
             ops = self.rack.disconnect(dn.mod, i)
         elif self.nodes[ep[0]].kind == "pc_delay":          # tap k -> PC window slot (broadcast)
@@ -468,6 +482,8 @@ class Graph:
             if ep[1] not in (0, 1):
                 raise GraphError("pc_play has outputs 0 and 1")
             ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.PLAY_SLOTS[ep[1]])  # broadcast
+        elif ep[0] == "bridge_play":
+            ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.BRIDGE_PLAY_SLOTS[ep[1]])
         else:
             src = self.nodes[ep[0]].mod
             if ep[0] == "pc_midi" and dn.mod.dsp != src.dsp and self.midi_fifo is not None:
@@ -481,6 +497,47 @@ class Graph:
             self._midi_readers[dnid, i] = copy
         self._drop_midi_copies()
 
+    # ---- the bridge: channels between a program on the PC and any DSP (second PCM device, pulsar_uapi.h SET_BRIDGE)
+    def start_bridge(self):
+        """False when the driver has no bridge: an older one, or a program that does not let go of the old stream."""
+        n = len(pl.BRIDGE_PLAY_SLOTS)
+        # An idle slot repeats its window of 128 words, random after power-on
+        for slot in pl.BRIDGE_PLAY_SLOTS:
+            for k in range(0x80):
+                self.b.bar.wr(pl.SRAM + 0x80 * slot + k, 0)
+        for tries in range(20):
+            try:
+                pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS, [0] * n)
+                break
+            except OSError as e:
+                if e.errno != errno.EBUSY or tries == 19:
+                    print("pulsard: no bridge channels: %s" % e, flush=True)
+                    return False
+                time.sleep(.1)
+        self.bridge_cap = [0] * n
+        self.add_node("bridge_play", "Bridge Playback", fixed=True, nid="bridge_play")
+        self.add_node("bridge_rec", "Bridge Record", fixed=True, nid="bridge_rec")
+        return True
+
+    def _link_bridge(self, ep, ch):
+        slot = 0
+        if ep is not None:
+            src = self.nodes[ep[0]]
+            if src.kind != "module" or ep[1] < src.mod.cls.numAsyncOut:
+                raise GraphError("%s output %d cannot go to the PC: no audio output of a module" % ep)
+            j = ep[1] - src.mod.cls.numAsyncOut
+            addr, ops = self.rack.share_sync_output(src.mod, j)
+            self.execute(ops)
+            slot = (addr - 0xC000) // 2
+            taken = [k for k, s in enumerate(self.bridge_cap) if s == slot and k != ch]
+            if taken or slot in self.pc_rec_slots:
+                raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
+        want = list(self.bridge_cap)
+        want[ch] = slot
+        if want != self.bridge_cap:
+            pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS, want)
+            self.bridge_cap = want
+
     def _refresh_from(self, dev):
         """Re-link everything fed by the outputs of device `dev` (after its inputs or switches changed)."""
         for (d, i), (s_, o) in list(self.wires.items()):
@@ -490,7 +547,7 @@ class Graph:
                     self._link(ep, dn, ii)
 
     def connect(self, src, out, dst, inp):
-        if self.node(dst).kind not in ("module", "device"):
+        if self.node(dst).kind not in ("module", "device", "bridge_rec"):
             raise GraphError("%s has no wirable inputs" % dst)
         targets = self._dst_eps(dst, inp)
         ep = self._src_ep(src, out)
@@ -511,7 +568,14 @@ class Graph:
             targets = self._dst_eps(dst, inp)
             ep = self._src_ep(src, out)
         for dn, i in targets:
-            self._link(ep, dn, i)
+            try:
+                self._link(ep, dn, i)
+            except Exception:
+                if self.nodes[dst].kind == "bridge_rec":     # still carries what it did
+                    self.wires.pop((dst, inp))
+                    if prev is not None:
+                        self.wires[(dst, inp)] = prev
+                raise
         self.values.pop((dst, inp), None)
         if self.nodes[dst].kind == "device":
             self._refresh_from(dst)
@@ -522,7 +586,7 @@ class Graph:
 
     def disconnect(self, dst, inp):
         dn = self.node(dst)
-        if dn.kind not in ("module", "device"):
+        if dn.kind not in ("module", "device", "bridge_rec"):
             raise GraphError("%s inputs cannot be changed" % dst)
         for t, i in self._dst_eps(dst, inp):
             self._link(None, t, i)
@@ -1601,6 +1665,8 @@ def main():
                   flush=True)
     except Exception as e:
         print("pulsard: licence not loaded: %s" % e, flush=True)
+    if graph.start_bridge():
+        print("pulsard: %d bridge channels each way (PCM device 1)" % len(pl.BRIDGE_PLAY_SLOTS), flush=True)
     if not a.no_midi:
         try:
             graph.midi_dsp = 2
