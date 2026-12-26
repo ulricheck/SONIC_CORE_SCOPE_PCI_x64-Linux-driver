@@ -26,6 +26,8 @@ import struct
 KIND_4K, KIND_32K, KIND_256K, KIND_ER = 0, 1, 2, 3
 KIND_RECORD = 4                   # not an atom: a ring to read, see record_alloc()
 RECORD_LEN, RECORD_MAX = 0x8000, 0x7000
+KIND_GLIDE = 5                    # not an atom: a long line whose time is a signal, see glide_alloc()
+GLIDE_SLOTS = list(range(0x1B0, 0x1B8))     # playback slots of the lines; delays of SCOPE devices take the lowest free ones
 KIND_NAMES = {KIND_4K: "4k", KIND_32K: "32k", KIND_256K: "256k", KIND_ER: "er"}
 
 LAT = 0x82                 # engine round trip DSP -> host ring -> DSP (scScope.sys FUN_180010440) [C]
@@ -143,6 +145,32 @@ def delay_alloc(bar, kind, write_slot, ntaps, delays=(), tap_slots=()):
         raise DelayError("PULSAR_IOCTL_DELAY_ALLOC failed: %s" % e)
     v = struct.unpack(_ALLOC_FMT, bytes(buf))
     return v[35], list(v[3:3 + ntaps])
+
+
+def glide_supported(bar):
+    """True if the loaded driver has the gliding line (ntaps 0 only asks)."""
+    import fcntl
+    if _fd(bar) is None:
+        return True
+    try:
+        fcntl.ioctl(_fd(bar), IOCTL_ALLOC, bytearray(struct.pack(_ALLOC_FMT, KIND_GLIDE, 0, 0, *[0] * 36)), True)
+    except OSError:
+        return False
+    return True
+
+
+def glide_alloc(bar, slot, time_slot, tap_slot):
+    """A line from capture slot `slot` to playback slot `tap_slot`, its time (full scale 2^20 samples) from capture
+    slot `time_slot`. -> handle, for delay_free()."""
+    import fcntl
+    if _fd(bar) is None:
+        return delay_alloc(bar, KIND_GLIDE, slot, 1, tap_slots=[tap_slot])[0]
+    buf = bytearray(struct.pack(_ALLOC_FMT, KIND_GLIDE, slot, 1, tap_slot, *[0] * 31, 0, time_slot, 0, 0))
+    try:
+        fcntl.ioctl(_fd(bar), IOCTL_ALLOC, buf, True)
+    except OSError as e:
+        raise DelayError("PULSAR_IOCTL_DELAY_ALLOC failed: %s" % e)
+    return struct.unpack(_ALLOC_FMT, bytes(buf))[35]
 
 
 def delay_free(bar, handle, slots=()):

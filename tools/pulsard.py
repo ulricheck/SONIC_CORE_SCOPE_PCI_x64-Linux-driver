@@ -23,9 +23,11 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
   reset                                   back to the base configuration
   set_gui gui                             store GUI data (layout) with the rack
   devices [refresh]                       SCOPE devices (.dev) that can be built (complete, licensed, not too big)
-  load_device file [dsp] [name] [params] [voices]
+  load_device file [dsp] [name] [params] [voices] [open]
                                           build a device: one node with the device's ports and parameters
-                                          (voices: devices with a MIDI input, default 1)
+                                          (voices: devices with a MIDI input, default 1;
+                                          open: more inputs of the node, [{"name", "to": [[inner module, input]]}].
+                                          Unconnected, the device's own wire stays in use)
   clock source                            experiment, only with --clock-tests: sample clock from another source
   set_param id name value                 set a device parameter in display units (Hz, dB, %...)
 
@@ -37,6 +39,8 @@ the graph. An output can feed one channel only.
 Node "trace" has 16 inputs for a scope. What is wired there the card writes into rings of 743 ms (44.1 kHz) by itself:
   trace in [since]                        samples of these inputs since a position: {from, to, data: [base64 of
                                           little endian 32-bit samples, null when nothing is wired]}. Go on with `to`
+Nodes "delay_in" and "delay_out" are eight long delay lines in the PC's memory for modular patches. Line k: sound at input
+2k, its time at input 2k + 1 as a signal (full scale is 2^20 samples), output k. It glides to a new time.
 Node "pc_play" is the audio coming from the PC (ALSA playback, 2 sync outputs); "pc_rec" is the audio going
 to the PC (ALSA capture, fixed to the analog inputs for now).
 """
@@ -173,8 +177,10 @@ class Node:
             return self._ports("in")
         if self.kind == "pc_delay":
             return self.pcd.inputs()
-        if self.kind in ("pc_play", "bridge_play"):
+        if self.kind in ("pc_play", "bridge_play", "delay_out"):
             return []
+        if self.kind == "delay_in":
+            return [{"index": i, "name": "%s%d" % (("In", "Time")[i % 2], i // 2 + 1), "sync": True} for i in range(2 * len(pdl.GLIDE_SLOTS))]
         if self.kind in ("bridge_rec", "trace"):
             return self._channels()
         if self.kind == "pc_rec":
@@ -189,8 +195,10 @@ class Node:
             return self.pcd.outputs()
         if self.kind == "pc_play":
             return [{"index": i, "name": n, "sync": True} for i, n in enumerate(("L", "R"))]
-        if self.kind in ("pc_rec", "bridge_rec", "trace"):
+        if self.kind in ("pc_rec", "bridge_rec", "trace", "delay_in"):
             return []
+        if self.kind == "delay_out":
+            return [{"index": i, "name": "Out%d" % (i + 1), "sync": True} for i in range(len(pdl.GLIDE_SLOTS))]
         if self.kind == "bridge_play":
             return self._channels()
         outs = [p for p in self.mod.cls.pads if p.kind == "async_out"] + \
@@ -266,6 +274,7 @@ class Graph:
         self.default_wires = dict(self.wires)
         self.pc_rec_slots = set(h["cap_slots"])               # of the stereo device
         self.bridge_cap = []                 # capture slots of the bridge channels
+        self.delay_slots, self.delay_lines = {}, {}      # input of node "delay_in" -> capture slot, line -> kernel handle
         self.trace_rings = {}                # input of node "trace" -> (capture slot, kernel handle)
         self.gui = {}                                        # opaque GUI data (layout), kept in projects
         self.state_file = None                               # autosave target (set by main)
@@ -341,7 +350,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
+        return {"device_inputs": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -435,7 +444,7 @@ class Graph:
     def _src_ep(self, src, out, depth=0):
         """Real source (node id, output) of output `out` of node `src`, or None (silence)."""
         n = self.node(src)
-        if n.kind in ("pc_play", "bridge_play", "module", "pc_delay"):
+        if n.kind in ("pc_play", "bridge_play", "delay_out", "module", "pc_delay"):
             if out >= len(n.outputs()):
                 raise GraphError("%s has no output %d" % (src, out))
             return (src, out)
@@ -458,9 +467,18 @@ class Graph:
             return self._src_ep(w[0], w[1], depth + 1) if w else None
         return None
 
+    def _own_source(self, n, nid, i):
+        """What input i of inner module nid of device n reads while the opened port in front of it is not connected."""
+        if n.kind != "device" or not n.dev.get("open"):
+            return None
+        for w in n.dev["plan"]["wires"]:
+            if w["in"] == i and n.dev["inner"].get(w["dst_key"]) == nid:
+                return (n.dev["inner"][w["src_key"]], w["out"])
+        return None
+
     def _dst_eps(self, dst, inp):
         n = self.node(dst)
-        if n.kind in ("module", "pc_delay", "bridge_rec", "trace"):
+        if n.kind in ("module", "pc_delay", "bridge_rec", "trace", "delay_in"):
             if inp >= len(n.inputs()):
                 raise GraphError("%s has no input %d" % (dst, inp))
             return [(dst, inp)]
@@ -484,6 +502,9 @@ class Graph:
         if dn.kind == "trace":
             self._link_trace(ep, i)
             return
+        if dn.kind == "delay_in":
+            self._link_line(ep, i)
+            return
         if ep is None:
             ops = self.rack.disconnect(dn.mod, i)
         elif self.nodes[ep[0]].kind == "pc_delay":          # tap k -> PC window slot (broadcast)
@@ -492,6 +513,8 @@ class Graph:
             if ep[1] not in (0, 1):
                 raise GraphError("pc_play has outputs 0 and 1")
             ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.PLAY_SLOTS[ep[1]])  # broadcast
+        elif ep[0] == "delay_out":
+            ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pdl.GLIDE_SLOTS[ep[1]])
         elif ep[0] == "bridge_play":
             ops = self.rack.link_input(dn.mod, i, 0xC000 + 2 * pl.BRIDGE_PLAY_SLOTS[ep[1]])
         else:
@@ -555,7 +578,7 @@ class Graph:
         old = self.trace_rings.get(ch)
         if old and old[0] == slot:
             return
-        if slot is not None and (slot in self.bridge_cap or slot in self.pc_rec_slots):
+        if slot is not None and (slot in self.bridge_cap or slot in self.pc_rec_slots or slot in self.delay_slots.values()):
             raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
         try:
             if slot is not None:                          # inputs with the same source share its ring
@@ -589,12 +612,46 @@ class Graph:
             data.append(None if raw is None else base64.b64encode(raw).decode())
         return {"from": start, "to": at, "data": data}
 
+    # ---- delay lines in the PC's memory whose time is a signal (pulsar_uapi.h, PULSAR_DELAY_GLIDE)
+    def start_delay_lines(self):
+        """False when the driver has none."""
+        if not pdl.glide_supported(self.b.bar):
+            print("pulsard: no gliding delay lines in this driver", flush=True)
+            return False
+        for slot in pdl.GLIDE_SLOTS:                      # random after power-on, and read before a line exists
+            for k in range(0x80):
+                self.b.bar.wr(pl.SRAM + 0x80 * slot + k, 0)
+        self.add_node("delay_in", "Delay Line Inputs", fixed=True, nid="delay_in")
+        self.add_node("delay_out", "Delay Line Outputs", fixed=True, nid="delay_out")
+        return True
+
+    def _link_line(self, ep, i):
+        slot = None if ep is None else self._capture_slot(ep)
+        if slot == self.delay_slots.get(i):
+            return
+        if slot is not None and (slot in self.bridge_cap or slot in self.pc_rec_slots or slot in self.delay_slots.values()
+                                 or slot in [s for s, _ in self.trace_rings.values()]):
+            raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
+        k, was = i // 2, self.delay_slots.pop(i, None)
+        if slot is not None:
+            self.delay_slots[i] = slot
+        try:
+            if k in self.delay_lines:
+                pdl.delay_free(self.b.bar, self.delay_lines.pop(k), (pdl.GLIDE_SLOTS[k],))
+            if 2 * k in self.delay_slots and 2 * k + 1 in self.delay_slots:
+                self.delay_lines[k] = pdl.glide_alloc(self.b.bar, self.delay_slots[2 * k], self.delay_slots[2 * k + 1], pdl.GLIDE_SLOTS[k])
+        except pdl.DelayError as e:
+            self.delay_slots.pop(i, None)
+            if was is not None:
+                self.delay_slots[i] = was
+            raise GraphError(str(e))
+
     def _link_bridge(self, ep, ch):
         slot = 0
         if ep is not None:
             slot = self._capture_slot(ep)
             taken = [k for k, s in enumerate(self.bridge_cap) if s == slot and k != ch]
-            if taken or slot in self.pc_rec_slots or slot in [s for s, _ in self.trace_rings.values()]:
+            if taken or slot in self.pc_rec_slots or slot in [s for s, _ in self.trace_rings.values()] + list(self.delay_slots.values()):
                 raise GraphError("%s output %d is on its way to the PC already, one channel for each output" % ep)
         want = list(self.bridge_cap)
         want[ch] = slot
@@ -611,7 +668,7 @@ class Graph:
                     self._link(ep, dn, ii)
 
     def connect(self, src, out, dst, inp):
-        if self.node(dst).kind not in ("module", "device", "bridge_rec", "trace"):
+        if self.node(dst).kind not in ("module", "device", "bridge_rec", "trace", "delay_in"):
             raise GraphError("%s has no wirable inputs" % dst)
         targets = self._dst_eps(dst, inp)
         ep = self._src_ep(src, out)
@@ -635,7 +692,7 @@ class Graph:
             try:
                 self._link(ep, dn, i)
             except Exception:
-                if self.nodes[dst].kind in ("bridge_rec", "trace"):     # still carries what it did
+                if self.nodes[dst].kind in ("bridge_rec", "trace", "delay_in"):     # still carries what it did
                     self.wires.pop((dst, inp))
                     if prev is not None:
                         self.wires[(dst, inp)] = prev
@@ -650,10 +707,10 @@ class Graph:
 
     def disconnect(self, dst, inp):
         dn = self.node(dst)
-        if dn.kind not in ("module", "device", "bridge_rec", "trace"):
+        if dn.kind not in ("module", "device", "bridge_rec", "trace", "delay_in"):
             raise GraphError("%s inputs cannot be changed" % dst)
         for t, i in self._dst_eps(dst, inp):
-            self._link(None, t, i)
+            self._link(self._own_source(dn, t, i), t, i)
         w = self.wires.pop((dst, inp), None)
         self.values.pop((dst, inp), None)
         if w is not None and self._is_dynamic(w[0]):
@@ -859,7 +916,47 @@ class Graph:
                     for k in b["keys"]]
         return [(k, b["in"], int(round(value)) & 0xFFFFFFFF) for k in b["keys"]]
 
-    def _plan(self, path, switch_values=None, voices=None):
+    def _open_inputs(self, p, opened, name):
+        """Plan with more input ports: inputs of modules inside the device.  Its own wires stay in the plan."""
+        import pulsar_license as plic
+        if not isinstance(opened, list) or not all(isinstance(o, dict) and o.get("name") and o.get("to") for o in opened):
+            raise GraphError("open: a list of names and the inputs they lead to is needed")
+        if p.get("voices", 1) != 1:
+            raise GraphError("inputs of %s can only be opened with one voice" % name)
+        cls = {m["key"]: pm.ModuleClass(os.path.join(self.dsp_dir, m["dsp_file"])) for m in p["modules"] if m.get("dsp_file")}
+        licence = {k for k, c in cls.items() if plic.needs_unlock(c)}
+        source = {(w["dst_key"], w["in"]): w["src_key"] for w in p["wires"]}
+        knobs = {(c["key"], c["in"]) for c in p["consts"]} | \
+                {(t.get("key"), t.get("in")) for q in p["params"] for t in q.get("targets") or [] if isinstance(t, dict)}
+        taken = {tuple(t) for q in p["ports"] if q["dir"] == "in" for t in q.get("targets") or []}
+        names, ports = {q["name"] for q in p["ports"]}, list(p["ports"])
+        for o in opened:
+            targets, kinds = [], set()
+            for key, i in o["to"]:
+                if key not in cls:
+                    raise GraphError("open: %s has no module %s" % (name, key))
+                pad = next((x for x in cls[key].pads if x.kind == "in" and x.num == i), None)
+                if pad is None:
+                    raise GraphError("open: %s has no input %s" % (key, i))
+                if key in licence or source.get((key, i)) in licence:
+                    raise GraphError("open: %s input %d belongs to the licence check" % (key, i))
+                if (key, i) in knobs:
+                    raise GraphError("open: %s input %d belongs to a control of the device" % (key, i))
+                if (key, i) in taken:
+                    raise GraphError("open: %s input %d is already a port" % (key, i))
+                taken.add((key, i))
+                kinds.add(pad.sync)
+                targets.append([key, i])
+            if len(kinds) != 1:
+                raise GraphError("open: the inputs behind %s are not of the same kind" % o["name"])
+            if o["name"] in names:
+                raise GraphError("open: %s already has a port %s" % (name, o["name"]))
+            names.add(o["name"])
+            ports.append({"name": o["name"], "dir": "in", "sync": kinds.pop(), "midi": False, "target": targets[0],
+                          "targets": targets})
+        return dict(p, ports=ports)
+
+    def _plan(self, path, switch_values=None, voices=None, opened=None):
         """Checked plan of a device; one with a note input (synth) is expanded for `voices` voices, default 1."""
         import scope_device as sd
         if voices is not None and int(voices) < 1:
@@ -875,7 +972,9 @@ class Graph:
         missing = self.unlicensed(p)
         if missing:
             raise GraphError("%s needs a SCOPE licence you do not have: %s" % (os.path.basename(path), ", ".join(missing)))
-        return sd.without_controller_filter(p) if p.get("needs_midi") else p      # after the licence check
+        if p.get("needs_midi"):                                                   # after the licence check
+            p = sd.without_controller_filter(p)
+        return self._open_inputs(p, opened, os.path.basename(path)) if opened else p
 
     def unlicensed(self, p):
         """Names of the plan's licensed modules (magicProt + seg_id) not covered by the user's key file."""
@@ -890,16 +989,19 @@ class Graph:
                     out.append(m["dsp_file"])
         return sorted(set(out))
 
-    def load_device(self, file, dsp=None, title=None, params=None, structure=None, voices=None):
+    def load_device(self, file, dsp=None, title=None, params=None, structure=None, voices=None, open=None):
         """Build a SCOPE device as one node.  `structure` = plan inputs of dynamic devices (docs/device_format.md
         §10): {"@connected": [port names]} for the mixers whose channels exist only while their pads are
         connected; knob overrides are set through the structure parameters instead.
-        `voices`: devices with a note input only; they always run on one DSP."""
+        `voices`: devices with a note input only; they always run on one DSP.
+        `open`: more input ports, see _open_inputs."""
         import scope_device as sd
         if file in self.BUILTINS:
+            if open:
+                raise GraphError("%s has no inputs to open" % file)
             return self._load_builtin(file, dsp, title, params)
         path = self._device_path(file)
-        p0 = self._plan(path, voices=voices)
+        p0 = self._plan(path, voices=voices, opened=open)
         sv = {}
         if p0.get("dynamic_ports"):                 # pulsard state: nothing is connected to a new device
             sv["@connected"] = sorted(set((structure or {}).get("@connected") or []) & set(p0["dynamic_ports"]))
@@ -910,7 +1012,7 @@ class Graph:
                 for key, inp, raw in sd.targets_raw(plist[name], float(v), self.rate):
                     if inp == "switch":
                         sv[key] = raw
-        p = self._plan(path, sv, voices) if sv else p0
+        p = self._plan(path, sv, voices, open) if sv else p0
         dev_id = "n%d" % self._next
         self._next += 1
         rel = os.path.relpath(path, self.devices_dir) if self.devices_dir and path.startswith(self.devices_dir) else path
@@ -919,7 +1021,8 @@ class Graph:
                     "in_names": [q["name"] for q in p["ports"] if q["dir"] == "in"],
                     "out_names": [q["name"] for q in p["ports"] if q["dir"] == "out"],
                     "params_list": self._params_list(p), "params": {}, "user_params": set(),
-                    "host_funcs": self._host_funcs(p), "dsps": [], "voices": p.get("voices")}
+                    "host_funcs": self._host_funcs(p), "dsps": [], "voices": p.get("voices"),
+                    "open": open}
         self.nodes[dev_id] = node
         wish = [dsp]
         if dsp is None and p.get("needs_midi"):              # one whole DSP is wanted: the next one if memory is short
@@ -992,7 +1095,7 @@ class Graph:
         """Unload every module of the device and build it again from its switch values (keeps the node, its
         external wires and the parameter values)."""
         self._teardown(n)
-        p = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"))
+        p = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"), n.dev.get("open"))
         n.dev.update(plan=p, params_list=self._params_list(p), host_funcs=self._host_funcs(p))
         for q in n.dev["params_list"]:                       # controls that appear with a switch
             n.dev["params"].setdefault(q["name"], q.get("default"))
@@ -1328,7 +1431,7 @@ class Graph:
     def _replan_diff(self, n):
         import scope_device as sd
         old = n.dev["plan"]
-        new = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"))
+        new = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"), n.dev.get("open"))
         inner = n.dev["inner"]
         new_mods = {m["key"]: m for m in new["modules"]}
         removed = [k for k in reversed(old["order"]) if k in inner and k not in new_mods]
@@ -1387,7 +1490,7 @@ class Graph:
             w = self.wires.get((n.id, k))
             ep = self._src_ep(*w) if w else None
             for key, i in new_t:
-                self._link(ep, inner[key], i)
+                self._link(ep if w else self._own_source(n, inner[key], i), inner[key], i)
         self._push_host_funcs(n)
         for name in sorted(n.dev.get("user_params") or ()):
             if name in n.dev["params"] and any(q["name"] == name for q in n.dev["params_list"]):
@@ -1530,6 +1633,7 @@ class Graph:
                        "dsp": None if n.dev["plan"].get("dynamic_ports") or len(n.dev.get("dsps") or ()) > 1
                        else n.dsp},
                       **({"voices": n.dev["voices"]} if n.dev.get("voices") else {}),
+                      **({"open": n.dev["open"]} if n.dev.get("open") else {}),
                       **({"structure": {"@connected": n.dev["switch_values"]["@connected"]}}
                          if n.dev["switch_values"].get("@connected") else {}))
                  for n in self.nodes.values() if n.kind == "device"]
@@ -1560,7 +1664,7 @@ class Graph:
             try:
                 if "device" in m:
                     ids[m["id"]] = self.load_device(m["device"], m.get("dsp"), m.get("title"), m.get("params"),
-                                                    m.get("structure"), m.get("voices"))
+                                                    m.get("structure"), m.get("voices"), m.get("open"))
                 else:
                     ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"), m.get("voices"))
             except Exception as e:                           # keep going: report what could not be restored
@@ -1646,7 +1750,7 @@ class Handler(socketserver.StreamRequestHandler):
                         res = {}
                     elif cmd == "load_device":
                         res = {"id": g.load_device(req["file"], req.get("dsp"), req.get("name"), req.get("params"),
-                                                   req.get("structure"), req.get("voices"))}
+                                                   req.get("structure"), req.get("voices"), req.get("open"))}
                     elif cmd == "meters":
                         res = {"meters": g.meters(req["id"])}
                     elif cmd == "peek":
@@ -1761,6 +1865,8 @@ def main():
         print("pulsard: %d bridge channels each way (PCM device 1)" % len(pl.BRIDGE_PLAY_SLOTS), flush=True)
     if graph.start_traces():
         print("pulsard: signal traces", flush=True)
+    if graph.start_delay_lines():
+        print("pulsard: %d gliding delay lines" % len(pdl.GLIDE_SLOTS), flush=True)
     if not a.no_midi:
         try:
             graph.midi_dsp = 2
