@@ -32,7 +32,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |Sample clock from the word clock input or through the bus cable, `--clock word`|feature/clock-source 6fa6ea6 to f1832c9|Card: both cards follow a 44.1 kHz word clock. **Way back to the own clock: simulated**|
 |SCOPE devices with a note input, `voices`, licence checked as before. Each on one DSP|feature/midi-devices 438664f, b084d89|Card: EZSynth and miniscope, pitch, bend, release|
 |MIDI input on every DSP that has a synth, `midi_any_dsp` in `status`|feature/midi-devices e60d8d1|Card: twelve synths on seven DSPs|
-|Second PCM device "Pulsar2 DSP Bridge": 16 channels each way between a program and any DSP, nodes `bridge_play` and `bridge_rec`, `PULSAR_IOCTL_SET_BRIDGE`|feature/bridge-pcm 9e8f622|**Simulated:** the kernel code runs as a program against a fake card (`tests/kernel/run.sh`)|
+|Second PCM device "Pulsar2 DSP Bridge": 16 channels each way between a program and any DSP, nodes `bridge_play` and `bridge_rec`, `PULSAR_IOCTL_SET_BRIDGE`|feature/bridge-pcm 9e8f622|Card (SCOPE SP): 16 channels bit exact and in the same sample, 100 s, 898 samples there and back with blocks of 256. Changing the route while running and killed programs: simulated (`tests/kernel/run.sh`)|
 
 ### Compatibility
 
@@ -47,7 +47,8 @@ When you add something: one entry here, with the branch, the reason and how it w
 
 ### Before the pull request
 
-- [ ] Measure the bridge on the card, channels in step, delay, long run
+- [ ] Bridge: several hours, and on the Pulsar II
+- [ ] Playback pointer: the card fetches a ring section up to about 5 samples after its counter has reached it. A program that lets ALSA silence what has been played (`silence_size` = boundary) loses words at section starts. Seen on the card. Report the pointer a little later, or document it
 - [ ] Way back to the own clock on the card
 - [ ] Decide on the async cleanup: only with a spare card start and permission
 - [ ] README.md and README.it.md for the new user-visible features
