@@ -36,7 +36,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |MIDI IN and OUT sockets of the card as an ALSA port, "Pulsar2 MIDI Socket" or "Scope MIDI Socket", `midi_sockets` in `status`|feature/midi-sockets ff4b75f, on top of feature/bridge-pcm|Card: both cards at once, cable between them: notes, clock, SysEx of 302 bytes, 1000 controllers at the speed of the cable, all bytes right both ways|
 |Signal traces for a scope: node `trace` with 16 inputs, command `trace`, delay kind `PULSAR_DELAY_RECORD` and `PULSAR_IOCTL_DELAY_READ`. The card writes the samples into the PC's memory, no DSP cycles|feature/signal-traces eb371ab, on top of feature/midi-sockets|SCOPE SP: 16 signals, 20 s, no sample missing or wrong; no load measurable. Pulsar II: only started. Simulated (`tests/kernel/run.sh`, `tests/test_traces.py`)|
 |Inputs of modules inside a device as ports: `load_device` with `open`, `device_inputs` in `status`. The device's own wire stays in use until a wire comes and returns after it, so a synth plays by MIDI or by signals. Pads of controls and of the licence module are refused, the licence is checked as before|feature/device-inputs, on top of feature/signal-traces|Card (SCOPE SP): pitch, gate and cutoff of two synths by signals, back to MIDI after the wire is gone. Refusals: simulated (`tests/test_device_inputs.py`)|
-|Gliding delay lines: `PULSAR_DELAY_GLIDE`, a long line in the PC's memory whose time is a signal of the DSPs, sample by sample. Nodes `delay_in` and `delay_out`, eight lines. For modular patches, not a SCOPE atom|feature/glide-delay 9b5949c, ce1cfc7, on top of feature/device-inputs|Simulated (`tests/kernel/run.sh`, `tests/test_delay_lines.py`). **Not tried on a card**|
+|Gliding delay lines: `PULSAR_DELAY_GLIDE`, a long line in the PC's memory whose time is a signal of the DSPs, sample by sample. Nodes `delay_in` and `delay_out`, eight lines. For modular patches, not a SCOPE atom|feature/glide-delay 9b5949c, ce1cfc7, on top of feature/device-inputs|Card (SCOPE SP): one line at a time, 2,700 to 88,420 samples exact to the sample, glides without a gap. Pulsar II and eight at once: simulated (`tests/kernel/run.sh`, `tests/test_delay_lines.py`)|
 
 ### Compatibility
 
@@ -58,7 +58,8 @@ When you add something: one entry here, with the branch, the reason and how it w
 - [x] Signal traces on the SCOPE SP: a section of 64 samples is enough distance to what is being written
 - [ ] Signal traces: several hours, Pulsar II
 - [x] Opened device inputs on the card
-- [ ] Gliding delay lines on the card
+- [x] Gliding delay lines on the SCOPE SP
+- [ ] Gliding delay lines: eight at once, time in the interrupt, Pulsar II
 - [ ] Way back to the own clock on the card
 - [ ] Decide on the async cleanup: only with a spare card start and permission
 - [ ] README.md and README.it.md for the new user-visible features
