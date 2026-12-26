@@ -16,6 +16,8 @@
  *       into the output's own 0x1000-word ring (entry P). Shorter delays read the input ring like a 4k tap.
  *   PULSAR_DELAY_ER   ("PC Early Reflection"): input ring (P|1) into a 0x10000-word host line; the IRQ
  *       computes out = sum(gain_i * line[w - delay_i]) for up to 16 taps into the output's own ring.
+ *   PULSAR_DELAY_RECORD (not a SCOPE atom): a 0x8000-word input ring without taps, for a program that wants to
+ *       see a signal (pulsar_delay_read). Costs the DSPs nothing beyond the capture slot.
  *
  * Delay values come either from the host (PULSAR_DELAY_P_DELAY) or from a DSP async output that the DSP
  * sends to a BAR SRAM dword (header 0x63E00000 | index); that dword is polled once per block.
@@ -30,6 +32,7 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/dma-mapping.h>
+#include <linux/uaccess.h>
 
 #include "pulsar.h"
 
@@ -269,10 +272,13 @@ int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a)
 	case PULSAR_DELAY_ER:
 		maxtaps = 1;
 		break;
+	case PULSAR_DELAY_RECORD:
+		maxtaps = 0;
+		break;
 	default:
 		return -EINVAL;
 	}
-	if (!a->ntaps || a->ntaps > maxtaps ||
+	if (!a->ntaps != !maxtaps || a->ntaps > maxtaps ||
 	    a->write_slot < 0x40 || a->write_slot >= PULSAR_SLOT_PC_FIRST)
 		return -EINVAL;
 	for (k = 0; k < a->ntaps; k++) {
@@ -289,7 +295,7 @@ int pulsar_delay_alloc(struct pulsar_card *chip, struct pulsar_delay_alloc *a)
 	d->kind = a->kind;
 	d->write_slot = a->write_slot;
 	d->ntaps = a->ntaps;
-	d->ring_len = a->kind == PULSAR_DELAY_32K ? 0x8000 : PULSAR_RING_FRAMES;
+	d->ring_len = a->kind == PULSAR_DELAY_32K || a->kind == PULSAR_DELAY_RECORD ? PULSAR_RECORD_LEN : PULSAR_RING_FRAMES;
 	err = ring_alloc(chip, d->ring_len * 4, &d->ring, &d->ring_dma);
 	if (err)
 		goto fail;
@@ -471,6 +477,36 @@ int pulsar_delay_param(struct pulsar_card *chip, const struct pulsar_delay_param
 	}
 out:
 	spin_unlock_irqrestore(&chip->reg_lock, flags);
+	mutex_unlock(&chip->delay_mutex);
+	return err;
+}
+
+/* The card collects a slot's samples in its window and writes them in sections of up to 64, so the section
+ * before the current one is the last that is sure to be complete. */
+int pulsar_delay_read(struct pulsar_card *chip, struct pulsar_delay_read *r)
+{
+	struct pulsar_delay *d;
+	u32 __user *to = u64_to_user_ptr(r->data);
+	u32 first;
+	int err = 0;
+
+	r->end = ((readl(chip->iobase + PULSAR_REG_SAMPLE_COUNT) & ~63) - 64) & (PULSAR_RECORD_LEN - 1);
+	if (!r->count)
+		return 0;
+	if (r->count > PULSAR_RECORD_MAX || r->start >= PULSAR_RECORD_LEN)
+		return -EINVAL;
+	mutex_lock(&chip->delay_mutex);         /* the ring stays while it is copied */
+	d = find_delay(chip, r->handle);
+	if (!d) {
+		err = -ENOENT;
+	} else if (d->kind != PULSAR_DELAY_RECORD) {
+		err = -EINVAL;
+	} else {
+		first = min_t(u32, r->count, d->ring_len - r->start);
+		if (copy_to_user(to, d->ring + r->start, first * 4) ||
+		    (r->count > first && copy_to_user(to + first, d->ring, (r->count - first) * 4)))
+			err = -EFAULT;
+	}
 	mutex_unlock(&chip->delay_mutex);
 	return err;
 }

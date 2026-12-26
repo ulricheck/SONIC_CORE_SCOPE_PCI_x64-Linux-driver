@@ -24,6 +24,8 @@ import struct
 # kind = PULSAR_DELAY_* of pulsar_uapi.h
 # ---------------------------------------------------------------------------------------------------------
 KIND_4K, KIND_32K, KIND_256K, KIND_ER = 0, 1, 2, 3
+KIND_RECORD = 4                   # not an atom: a ring to read, see record_alloc()
+RECORD_LEN, RECORD_MAX = 0x8000, 0x7000
 KIND_NAMES = {KIND_4K: "4k", KIND_32K: "32k", KIND_256K: "256k", KIND_ER: "er"}
 
 LAT = 0x82                 # engine round trip DSP -> host ring -> DSP (scScope.sys FUN_180010440) [C]
@@ -81,6 +83,7 @@ def pad_role(spec, i):
 P_DELAY, P_SOURCE, P_GAIN, P_NTAPS = 0, 1, 2, 3
 _ALLOC_FMT = "<III16H16iI3I"                  # struct pulsar_delay_alloc
 _PARAM_FMT = "<IIIi"                          # struct pulsar_delay_param
+_READ_FMT = "<IIIIQ"                          # struct pulsar_delay_read
 
 
 def _ioc(dirbits, nr, size):
@@ -90,6 +93,7 @@ def _ioc(dirbits, nr, size):
 IOCTL_ALLOC = _ioc(3, 0x10, struct.calcsize(_ALLOC_FMT))
 IOCTL_FREE = _ioc(1, 0x11, 4)
 IOCTL_PARAM = _ioc(1, 0x12, struct.calcsize(_PARAM_FMT))
+IOCTL_READ = _ioc(3, 0x13, struct.calcsize(_READ_FMT))
 
 
 class DelayError(Exception):
@@ -164,6 +168,29 @@ def delay_param(bar, handle, param, index, value):
         fcntl.ioctl(fd, IOCTL_PARAM, struct.pack(_PARAM_FMT, handle, param, index, v))
     except OSError as e:
         raise DelayError("PULSAR_IOCTL_DELAY_PARAM failed: %s" % e)
+
+
+# ---- signal traces: the card writes a DSP output into a ring by itself, 743 ms at 44.1 kHz
+
+def record_alloc(bar, write_slot):
+    return delay_alloc(bar, KIND_RECORD, write_slot, 0)[0]
+
+
+def record_read(bar, handle, start, count):
+    """-> (end, bytes of `count` little endian 32-bit samples from position `start`). count 0: only the position."""
+    import ctypes
+    import fcntl
+    fd = _fd(bar)
+    if fd is None:                            # dry run: time goes on, the signal is silence
+        import time
+        return int(time.monotonic() * 48000) % RECORD_LEN & ~63, bytes(4 * count)
+    data = ctypes.create_string_buffer(4 * count or 4)
+    buf = bytearray(struct.pack(_READ_FMT, handle, start, count, 0, ctypes.addressof(data)))
+    try:
+        fcntl.ioctl(fd, IOCTL_READ, buf, True)
+    except OSError as e:
+        raise DelayError("PULSAR_IOCTL_DELAY_READ failed: %s" % e)
+    return struct.unpack(_READ_FMT, bytes(buf))[3], data.raw[:4 * count]
 
 
 # ---------------------------------------------------------------------------------------------------------

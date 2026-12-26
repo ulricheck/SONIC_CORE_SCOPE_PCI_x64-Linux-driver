@@ -32,6 +32,7 @@ static int pulsar_hwdep_ioctl(struct snd_hwdep *hw, struct file *file,
 	struct pulsar_msg *msg;
 	struct pulsar_delay_alloc dalloc;
 	struct pulsar_delay_param dparam;
+	struct pulsar_delay_read dread;
 	u32 handle;
 	int err;
 
@@ -73,6 +74,13 @@ static int pulsar_hwdep_ioctl(struct snd_hwdep *hw, struct file *file,
 		if (copy_from_user(&dparam, (void __user *)arg, sizeof(dparam)))
 			return -EFAULT;
 		return pulsar_delay_param(chip, &dparam);
+	case PULSAR_IOCTL_DELAY_READ:
+		if (copy_from_user(&dread, (void __user *)arg, sizeof(dread)))
+			return -EFAULT;
+		err = pulsar_delay_read(chip, &dread);
+		if (!err && copy_to_user((void __user *)arg, &dread, sizeof(dread)))
+			err = -EFAULT;
+		return err;
 	case PULSAR_IOCTL_GET_INFO:
 		info.board_raw_id = chip->board_raw_id;
 		info.board_rev = chip->board_rev;

@@ -105,11 +105,12 @@ struct pulsar_bridge_route {
 #define PULSAR_DELAY_32K       1      /* "PC Master 32k Delay": 0x8000-word ring, 8 taps, 194..32768    */
 #define PULSAR_DELAY_256K      2      /* "PC 256k Delay": 1 output, 194..0x3fc00 (host copy beyond 2 blocks) */
 #define PULSAR_DELAY_ER        3      /* "PC Early Reflection": 1 output, 16 taps with gains (host computed) */
+#define PULSAR_DELAY_RECORD    4      /* no output, ntaps 0: the ring is read with DELAY_READ             */
 
 struct pulsar_delay_alloc {
 	__u32 kind;                               /* PULSAR_DELAY_* */
 	__u32 write_slot;                         /* 0x40..0x17f */
-	__u32 ntaps;                              /* playback slots: 4K/32K 1..8, 256K/ER 1 */
+	__u32 ntaps;                              /* playback slots: 4K/32K 1..8, 256K/ER 1, RECORD 0 */
 	__u16 tap_slot[PULSAR_DELAY_MAX_TAPS];    /* in: 0 = kernel picks; out: slots used (0x180..0x1ff) */
 	__s32 delay[PULSAR_DELAY_MAX_TAPS];       /* initial delays (ER: the 16 reflections) */
 	__u32 handle;                             /* out */
@@ -129,6 +130,23 @@ struct pulsar_delay_param {
 	__s32 value;
 };
 
+/*
+ * Reads a RECORD ring. Positions are the card's sample counter modulo PULSAR_RECORD_LEN, the same for all rings.
+ * `end` is the first sample that may not have arrived yet, a multiple of 64. A reader that comes back in time
+ * goes on at its last `end` and misses nothing. count 0 gives only `end`, then handle 0 will do.
+ */
+#define PULSAR_RECORD_LEN      0x8000
+#define PULSAR_RECORD_MAX      0x7000 /* oldest sample before `end` that is not about to be written over */
+
+struct pulsar_delay_read {
+	__u32 handle;
+	__u32 start;                              /* position of the first sample */
+	__u32 count;                              /* samples, 0..PULSAR_RECORD_MAX */
+	__u32 end;                                /* out */
+	__u64 data;                               /* user pointer to __s32[count] */
+};
+
+#define PULSAR_IOCTL_DELAY_READ  _IOWR(PULSAR_IOCTL_MAGIC, 0x13, struct pulsar_delay_read)
 #define PULSAR_IOCTL_DELAY_ALLOC _IOWR(PULSAR_IOCTL_MAGIC, 0x10, struct pulsar_delay_alloc)
 #define PULSAR_IOCTL_DELAY_FREE  _IOW(PULSAR_IOCTL_MAGIC, 0x11, __u32)
 #define PULSAR_IOCTL_DELAY_PARAM _IOW(PULSAR_IOCTL_MAGIC, 0x12, struct pulsar_delay_param)
