@@ -286,22 +286,58 @@ class Graph:
             d.alloc_sync_output = self._reuse_sync_slot(d, d.alloc_sync_output)
 
     # ---- cross-DSP sync slots: pulsar_modules never gives a slot back (tcb_count only grows, 11 per DSP);
-    # pulsard keeps the slots of unloaded modules and hands them out again (their readers were re-linked)
+    # pulsard keeps the slots of unloaded modules and hands them out again (their readers were re-linked). When a DSP
+    # has none left, an output that no other DSP and nothing in the PC reads any more goes back to its own word.
     def _reuse_sync_slot(self, d, orig):
         pool = self._slot_pool[d.dspno]
 
         def alloc(mod, j):
+            ops = []
+            if mod.sync_slots[j] < 0 and not pool and not self._fresh_slots(d):
+                ops = self._take_slot_back(d)
             if mod.sync_slots[j] >= 0 or not pool:
                 return orig(mod, j)
             slot = pool.pop(0)
             mod.sync_slots[j] = slot
-            ops = []
             if mod.loaded and mod.syncout_sites.get(j):
                 op = d._patch_op(mod.syncout_sites[j], slot, "%s: sync out %d -> reused slot 0x%x" % (mod.name, j, slot))
                 if op is not None:
                     ops.append(op)
             return slot, ops
         return alloc
+
+    @staticmethod
+    def _fresh_slots(d):
+        """How often the sync block of a DSP can still grow."""
+        lim, c = d.tcb_base_limit(), d.tcb_count
+        while d.tcb_base + 2 * (c + 1) + 1 < lim:
+            c += 1
+        return c - d.tcb_count
+
+    def _idle_slots(self, dspno):
+        """(module, output) whose slot only modules on its own DSP read, or nobody."""
+        used = {a for d in self.rack.dsp if d.dspno != dspno for m in d.modules for a in m.inputs.values()}
+        to_pc = [*self.bridge_cap, *self.pc_rec_slots, *self.delay_slots.values(), *[s for s, _ in self.trace_rings.values()],
+                 *[n.pcd.write_slot for n in self.nodes.values() if n.kind == "pc_delay" and n.pcd.write_slot is not None]]
+        used |= {0xC000 + 2 * s for s in to_pc}
+        fixed = {id(n.mod) for n in self.nodes.values() if n.fixed and n.mod is not None}
+        return [(m, j) for m in self.rack.dsp[dspno].modules if id(m) not in fixed
+                for j, slot in enumerate(m.sync_slots) if slot >= 0 and slot not in used and m.syncout_sites.get(j)]
+
+    def _take_slot_back(self, d):
+        """One idle slot into the pool: the module writes its own word again, then its readers on this DSP follow."""
+        idle = self._idle_slots(d.dspno)
+        if not idle:
+            return []
+        mod, j = idle[0]
+        slot, home = mod.sync_slots[j], mod.seg_mod + mod.cls.off_sync_out(j)
+        mod.sync_slots[j] = -1
+        ops = [d._patch_op(mod.syncout_sites[j], home, "%s: sync out %d back from slot 0x%x" % (mod.name, j, slot))]
+        for m in d.modules:
+            for i in [i for i, a in m.inputs.items() if a == slot]:
+                ops += d.link_input(m, i, home)
+        self._slot_pool[d.dspno].append(slot)
+        return ops
 
     def _unload_mod(self, mod):
         ops = self.rack.unload(mod)
@@ -1146,12 +1182,7 @@ class Graph:
                         self.set_value(n.dev["inner"][k2], i2, r2)
 
     def _sync_slots_left(self, d):
-        x = self.rack.dsp[d]
-        lim, c, n = x.tcb_base_limit(), x.tcb_count, 0
-        while x.tcb_base + 2 * (c + 1) + 1 < lim:
-            c += 1
-            n += 1
-        return n + len(self._slot_pool.get(d, ()))
+        return self._fresh_slots(self.rack.dsp[d]) + len(self._slot_pool.get(d, ())) + len(self._idle_slots(d))
 
     def _place(self, p, mods, dsp=None, name="device", prefer=None, grow=False):
         """DSP of every plan module in `mods`: fixed modules keep theirs; the rest goes on one DSP when it fits
