@@ -1380,7 +1380,7 @@ class Graph:
 
     def peek(self, req):
         """Debug: read DSP words. {dsp, addr, count} or {id, [key], pad: in|ao|so, index, [count]}; for inputs also the
-        word the input points at."""
+        word the input points at. An output that another DSP reads is read in its slot, its own word is not written any more."""
         n = self.node(req["id"]) if "id" in req else None
         if n is not None and req.get("key"):
             n = self.node(n.dev["inner"][req["key"]])
@@ -1400,9 +1400,11 @@ class Graph:
         else:
             dsp, addr = int(req["dsp"]), int(req["addr"])
         out = []
+        slots = {addr - int(req.get("index", 0)) + j: slot for j, slot in enumerate(n.mod.sync_slots) if slot >= 0} if n is not None and req.get("pad", "so") == "so" else {}
         for k in range(min(64, int(req.get("count", 1)))):
-            v = self.b.get_value(dsp, addr + k)
-            row = {"dsp": dsp, "addr": addr + k, "value": v}
+            at = slots.get(addr + k, addr + k)
+            v = self.b.get_value(dsp, at)
+            row = {"dsp": dsp, "addr": at, "value": v}
             if n is not None and req.get("pad") == "in" and 0 < v < 0x10000:
                 row["points_to"] = self.b.get_value(dsp, v)
             out.append(row)
