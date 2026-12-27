@@ -61,16 +61,25 @@ static inline void writel(u32 v, void *p) { *(volatile u32 *)p = v; }
 #define memset_io memset
 #define u64_to_user_ptr(x) ((void *)(uintptr_t)(x))
 static inline unsigned long copy_to_user(void *to, const void *from, unsigned long n) { if (!to) return n; memcpy(to, from, n); return 0; }
+static char *low_start; static size_t low_size[1024];           /* bytes asked for, for every 128 KB */
 static inline void *low_memory(size_t n)      /* below 2 GB and aligned to 128 KB, as the card needs */
 {
 	static char *pool, *at;
 	if (!pool) {
 		pool = mmap(NULL, 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
 		if (pool == MAP_FAILED) abort();
-		at = (char *)(((uintptr_t)pool + 0x1ffff) & ~(uintptr_t)0x1ffff);
+		at = low_start = (char *)(((uintptr_t)pool + 0x1ffff) & ~(uintptr_t)0x1ffff);
 	}
+	low_size[(at - low_start) >> 17] = n;
 	at += (n + 0x1ffff) & ~(size_t)0x1ffff;
 	return at - ((n + 0x1ffff) & ~(size_t)0x1ffff);
+}
+static inline int low_mapped(uintptr_t a)     /* does the byte belong to an allocation, may the card touch it? */
+{
+	size_t k = (a - (uintptr_t)low_start) >> 17, first = k;
+
+	while (first && !low_size[first]) first--;
+	return a - (uintptr_t)low_start - (first << 17) < low_size[first];
 }
 struct device { int x; };
 static inline void *dma_alloc_coherent(struct device *d, size_t n, dma_addr_t *a, int f) { void *p = low_memory(n); (void)d; (void)f; memset(p, 0, n); *a = (uintptr_t)p; return p; }
