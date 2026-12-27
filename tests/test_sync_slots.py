@@ -111,6 +111,16 @@ class Slots(unittest.TestCase):
         self.g.disconnect("trace", 0)
         self.g.connect(self.module(A), 0, self.module(B), 0)
 
+    def test_peek_reads_where_the_output_is_now(self):
+        s, r = self.module(A), self.module(B)
+        words = {(A, self.home(s)): 11, (A, self.home(s) + 1): 12}
+        self.g.b.get_value = lambda d, a: words.get((d, a), 0)
+        self.assertEqual([w["value"] for w in self.g.peek({"id": s})], [11])
+        self.g.connect(s, 0, r, 0)                                # moved, its own word stays behind
+        words[A, self.slot(s)] = 22
+        self.assertEqual([(w["addr"], w["value"]) for w in self.g.peek({"id": s, "pad": "so", "index": 0, "count": 2})],
+                         [(self.slot(s), 22), (self.home(s) + 1, 12)])
+
     def test_edits_without_end(self):
         """Cables pulled and plugged for a long time, as in a modular patch."""
         sources, readers = [self.module(A) for _ in range(2 * self.room)], [self.module(B) for _ in range(self.room - 1)]   # a new wire comes before the old one goes
