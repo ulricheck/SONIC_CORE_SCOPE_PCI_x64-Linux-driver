@@ -389,7 +389,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"device_inputs": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
+        return {"device_inputs": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "tables": True, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -449,19 +449,45 @@ class Graph:
             raise GraphError("no DSP has %d free cycles for %s" % (need, cls.name))
         return best[0]
 
-    def load(self, file, dsp=None, name=None, voices=None):
+    def _table_class(self, file, table):
+        """The atom `file`, "ATOM.dsp#NAME", with the words of `table` in place of its own. Only for atoms that are nothing but a
+        table: no inputs, no code, no licence. NAME belongs to these words: on one DSP, atoms of one name share the memory."""
+        base, _, name = os.path.basename(file).partition("#")
+        if table is None:
+            raise GraphError("%s: the table is missing" % file)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            raise GraphError("a table needs a name: %s#NAME, of letters, digits, _ and -" % base)
+        cls = pm.ModuleClass(os.path.join(self.dsp_dir, base))
+        import pulsar_license as plic
+        data = [s for s in cls.obj.sections if s.name == "seg_dmda" and s.size]
+        if len(data) != 1 or cls.numIn or cls.numSyncOut or any(cls.size[k] for k in pm.PM_SEGS) or plic.needs_unlock(cls):
+            raise GraphError("%s is not a table" % base)
+        try:
+            words = base64.b64decode(table, validate=True)
+        except (ValueError, TypeError) as e:
+            raise GraphError("the table is not base64: %s" % e)
+        if len(words) != 4 * cls.size["seg_dmda"]:
+            raise GraphError("%s has %d words of 4 bytes, not %g" % (base, cls.size["seg_dmda"], len(words) / 4))
+        for n in self.nodes.values():
+            if n.kind == "module" and n.mod.cls.name == base + "#" + name and n.mod.cls.table != table:
+                raise GraphError("%s#%s is another table already" % (base, name))
+        data[0].data = b"".join(words[i:i + 4] + b"\0" for i in range(0, len(words), 4))      # 40 bits each, the last 8 unused
+        cls.name, cls.path, cls.table = base + "#" + name, cls.path + "#" + name, table
+        return cls
+
+    def load(self, file, dsp=None, name=None, voices=None, table=None):
         """`voices`: voice count of a polyphonic atom (MIDI Voice Control, 16MIX, 32ADD ...), limited to what the
-        atom has. Without it the atom keeps its own default, one voice."""
+        atom has. Without it the atom keeps its own default, one voice. `table`: see _table_class."""
         if voices is not None:
             voices = int(voices)
             if voices < 1:
                 raise GraphError("voices must be 1 or more")
         path = os.path.join(self.dsp_dir, os.path.basename(file))
-        cls = pm.ModuleClass(path)
+        cls = pm.ModuleClass(path) if table is None and "#" not in path else self._table_class(file, table)
         if dsp is None:
             dsp = self._pick_dsp(cls, voices)
         try:
-            mod, ops = self.rack.load(path, int(dsp), unlock=self.unlock)
+            mod, ops = self.rack.load(cls, int(dsp), unlock=self.unlock)
         except Exception as e:
             if type(e).__name__ == "LicenseError":
                 raise GraphError("no licence for %s: %s" % (os.path.basename(path), e))
@@ -1662,7 +1688,8 @@ class Graph:
     # ---- projects
     def export_project(self):
         mods = [dict({"id": n.id, "file": n.mod.cls.name, "dsp": n.dsp, "title": n.title},
-                     **({"voices": n.mod.voices} if getattr(n.mod, "voices", None) else {}))
+                     **({"voices": n.mod.voices} if getattr(n.mod, "voices", None) else {}),
+                     **({"table": n.mod.cls.table} if getattr(n.mod.cls, "table", None) else {}))
                 for n in self.nodes.values() if n.kind == "module" and not n.fixed and n.parent is None]
         mods += [dict({"id": n.id, "device": n.dev["file"], "title": n.title, "params": n.dev["params"],
                        # dynamic / multi-DSP devices are placed again when they are rebuilt
@@ -1702,7 +1729,7 @@ class Graph:
                     ids[m["id"]] = self.load_device(m["device"], m.get("dsp"), m.get("title"), m.get("params"),
                                                     m.get("structure"), m.get("voices"), m.get("open"))
                 else:
-                    ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"), m.get("voices"))
+                    ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"), m.get("voices"), m.get("table"))
             except Exception as e:                           # keep going: report what could not be restored
                 errors.append("module %s (%s): %s" % (m.get("title"), m.get("file") or m.get("device"), e))
         mapped = lambda nid: ids.get(nid, nid)
@@ -1796,7 +1823,7 @@ class Handler(socketserver.StreamRequestHandler):
                     elif cmd == "catalog":
                         res = {"modules": g.catalog(bool(req.get("refresh")))}
                     elif cmd == "load":
-                        res = {"id": g.load(req["file"], req.get("dsp"), req.get("name"), req.get("voices"))}
+                        res = {"id": g.load(req["file"], req.get("dsp"), req.get("name"), req.get("voices"), req.get("table"))}
                     elif cmd == "unload":
                         g.unload(req["id"])
                         res = {}
