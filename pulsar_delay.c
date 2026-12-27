@@ -249,11 +249,11 @@ static void delay_free_mem(struct pulsar_card *chip, struct pulsar_delay *d)
 	struct device *dev = &chip->pci->dev;
 
 	if (d->ring)
-		dma_free_coherent(dev, d->ring_len * 4, d->ring, d->ring_dma);
+		dma_free_coherent(dev, d->ring_len * 4 + PULSAR_RING_GUARD, d->ring, d->ring_dma);
 	if (d->out)
-		dma_free_coherent(dev, PULSAR_RING_BYTES, d->out, d->out_dma);
+		dma_free_coherent(dev, PULSAR_RING_BYTES + PULSAR_RING_GUARD, d->out, d->out_dma);
 	if (d->time)
-		dma_free_coherent(dev, PULSAR_RING_BYTES, d->time, d->time_dma);
+		dma_free_coherent(dev, PULSAR_RING_BYTES + PULSAR_RING_GUARD, d->time, d->time_dma);
 	vfree(d->line);
 	kfree(d);
 }
@@ -262,7 +262,7 @@ static void delay_free_mem(struct pulsar_card *chip, struct pulsar_delay *d)
  * as the entry format needs (low 14 / 17 bits carry flags and the start offset). */
 static int ring_alloc(struct pulsar_card *chip, size_t bytes, u32 **va, dma_addr_t *dma)
 {
-	*va = dma_alloc_coherent(&chip->pci->dev, bytes, dma, GFP_KERNEL);
+	*va = dma_alloc_coherent(&chip->pci->dev, bytes + PULSAR_RING_GUARD, dma, GFP_KERNEL);
 	if (!*va)
 		return -ENOMEM;
 	if ((*dma & (bytes - 1)) || upper_32_bits(*dma)) {

@@ -21,6 +21,8 @@ When you add something: one entry here, with the branch, the reason and how it w
 |`diag` read a wrong sample clock|The counter has 15 bits, its wrap is counted|feature/board-types 113d1ee|Card|
 |A module that did not fit left memory reserved|Undone when any part does not fit|feature/midi-devices c4f3fcd|Simulated, in use|
 |The GUI failed with more than 6 DSPs, its keyboard always played the Pulsar II|Load bars from `status`, MIDI client of the window's card|feature/gui-boards e6761b8|Simulated. Window opened on the SCOPE SP by the owner, no sound|
+|An output kept its slot to other DSPs until its module was unloaded, long after the last reader was gone: "sync block full" after many edits|`_take_slot_back`: when a DSP has none left, an idle output goes back to its own word, readers on its DSP follow|fix/spare-sync-slots 8e3c878, on top of feature/glide-delay|Simulated (`tests/test_sync_slots.py`), not yet on a card|
+|The card reads past the end of a playback ring: DMAR faults at the first address behind it, twice a lap. After one of them a SCOPE SP exchanged no more data with the PC, connection likely, not proven|`PULSAR_RING_GUARD`, a mapped page behind every ring|fix/ring-end 8cc8fa5, on top of feature/glide-delay|Faults seen on the card. Fix: test with a card made of memory, module builds. **Not on a card yet**|
 
 ### Added
 
@@ -36,7 +38,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |MIDI IN and OUT sockets of the card as an ALSA port, "Pulsar2 MIDI Socket" or "Scope MIDI Socket", `midi_sockets` in `status`|feature/midi-sockets ff4b75f, on top of feature/bridge-pcm|Card: both cards at once, cable between them: notes, clock, SysEx of 302 bytes, 1000 controllers at the speed of the cable, all bytes right both ways|
 |Signal traces for a scope: node `trace` with 16 inputs, command `trace`, delay kind `PULSAR_DELAY_RECORD` and `PULSAR_IOCTL_DELAY_READ`. The card writes the samples into the PC's memory, no DSP cycles|feature/signal-traces eb371ab, on top of feature/midi-sockets|SCOPE SP: 16 signals, 20 s, no sample missing or wrong; no load measurable. Pulsar II: only started. Simulated (`tests/kernel/run.sh`, `tests/test_traces.py`)|
 |Inputs of modules inside a device as ports: `load_device` with `open`, `device_inputs` in `status`. The device's own wire stays in use until a wire comes and returns after it, so a synth plays by MIDI or by signals. Pads of controls and of the licence module are refused, the licence is checked as before|feature/device-inputs, on top of feature/signal-traces|Card (SCOPE SP): pitch, gate and cutoff of two synths by signals, back to MIDI after the wire is gone. Refusals: simulated (`tests/test_device_inputs.py`)|
-|Gliding delay lines: `PULSAR_DELAY_GLIDE`, a long line in the PC's memory whose time is a signal of the DSPs, sample by sample. Nodes `delay_in` and `delay_out`, eight lines. For modular patches, not a SCOPE atom|feature/glide-delay 9b5949c, ce1cfc7, on top of feature/device-inputs|Simulated (`tests/kernel/run.sh`, `tests/test_delay_lines.py`). **Not tried on a card**|
+|Gliding delay lines: `PULSAR_DELAY_GLIDE`, a long line in the PC's memory whose time is a signal of the DSPs, sample by sample. Nodes `delay_in` and `delay_out`, eight lines. For modular patches, not a SCOPE atom|feature/glide-delay 9b5949c, ce1cfc7, on top of feature/device-inputs|Card (SCOPE SP): 2,700 to 88,420 samples exact to the sample, glides without a gap. Eight lines at once: interrupt 68 us, 109 us while all glide, 20 us without, every 23 ms. Pulsar II: simulated (`tests/kernel/run.sh`, `tests/test_delay_lines.py`)|
 
 ### Compatibility
 
@@ -48,7 +50,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 
 ### Tests
 
-`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
+`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
 
 ### Before the pull request
 
@@ -58,12 +60,15 @@ When you add something: one entry here, with the branch, the reason and how it w
 - [x] Signal traces on the SCOPE SP: a section of 64 samples is enough distance to what is being written
 - [ ] Signal traces: several hours, Pulsar II
 - [x] Opened device inputs on the card
-- [ ] Gliding delay lines on the card
+- [x] Gliding delay lines on the SCOPE SP
+- [x] Eight gliding delay lines at once, time in the interrupt
+- [ ] Gliding delay lines on the Pulsar II
+- [ ] Sync slots taken back: on the card, any click for the readers that move?
 - [ ] Way back to the own clock on the card
 - [ ] Decide on the async cleanup: only with a spare card start and permission
-- [ ] README.md and README.it.md for the new user-visible features
-- [ ] Take `--clock-tests` out, or say clearly that it is an experiment
-- [ ] Merge upstream `main`, run all tests again
+- [x] README.md and README.it.md for the new user-visible features (the Italian by us, to be read by the author)
+- [x] `--clock-tests` is called an experiment in its help and in the protocol
+- [ ] Merge upstream `main`, run all tests again (26 Dec: upstream is still at ff06f21, nothing to merge)
 - [ ] Ask the author: one package or single pull requests in the order of the branches
 
 Not part of it: branch `package`, our own Debian version 0.6.1+vosN with another maintainer.

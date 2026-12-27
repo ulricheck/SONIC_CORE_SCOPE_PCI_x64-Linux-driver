@@ -24,7 +24,7 @@ Project site: **https://pulsar.faghy.it**
 | Boot of the 6 DSPs (`puls2os*.21k` OS images) | **working**: every DSP answers |
 | Internal audio clock at 44.1 kHz | **working** (measured: 44,095 samples/s) |
 | 48 kHz | **working** (default, same as PipeWire) |
-| External clock | implemented, not yet tested |
+| Word clock (`--clock word`), from a Sync Plate or through the bus cable from a second card | **working** at 44.1 kHz, both cards. Loss of the clock is not handled. S/PDIF and ADAT as clock not tested |
 | DSP module loading (linker), analog outputs | **working**: test tone on outputs 1/2 |
 | Playback from the PC (ALSA PCM, PipeWire) | **working**: "Pulsar2 Stereo" output |
 | Recording from analog inputs 1/2 | **working**: "Pulsar2 Stereo" input |
@@ -42,8 +42,17 @@ Project site: **https://pulsar.faghy.it**
 | Licensed "Effect Package" devices: unlocked by the card with **your own** SCOPE licence key file (`sudo pulsar-import-dsp --license YOURSERIAL.v5`) | **working**: 107 devices with a licence |
 | Factory presets (`.pre`): preset menu in the device panel, `pulsarctl load_preset` | **working** |
 | PC MIDI in (ALSA sequencer client "Pulsar2 MIDI") + polyphonic test synth (4 voices) | **working**: notes and chords in tune |
-| Voice count for single polyphonic modules (`pulsarctl load M_V_M16E.dsp voices=4`), saved with projects | tested in the simulation |
-| Factory synths (voice arrays), ADAT/S/PDIF/MIDI ports | to do |
+| Voice count for single polyphonic modules (`pulsarctl load M_V_M16E.dsp voices=4`), saved with projects | **working** (tested on the card) |
+| Scope card with 14 DSPs (PCI `14b5:0200`) | **working** (one card with a P-Plate, start with `--untested`) |
+| Two cards in one PC, a daemon with its own socket for each | **working** |
+| 16 channels each way between a program and any DSP module: PCM device "Pulsar2 DSP Bridge", nodes `bridge_play` and `bridge_rec` | **working** (Scope card, bit exact) |
+| MIDI IN and OUT sockets of the card as an ALSA port ("Pulsar2 MIDI Socket", "Scope MIDI Socket") | **working** |
+| Factory synths with a note input, each on one DSP | **working**: EZSynth and miniscope tested on the Scope card with a licence. Controllers have no effect, larger synths do not fit |
+| Inputs inside a device as ports (`load_device` with `open`): pitch, gate or cutoff as signals | **working** (Scope card) |
+| Waveforms of up to 16 signals without load on the DSPs: node `trace`, command `trace` | **working** (Scope card) |
+| Eight long delay lines whose time is a signal: nodes `delay_in`, `delay_out` | **working** (Scope card) |
+| ADAT: the SCOPE modules of the ports load and pass audio | tested with loop cables; not offered as ALSA channels |
+| S/PDIF, synths over several DSPs | to do |
 
 ## Architecture
 

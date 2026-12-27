@@ -71,6 +71,9 @@
 #define PULSAR_SLOT_MAX                0x1ff
 #define PULSAR_RING_FRAMES             0x1000                  /* 16 KB ring per channel */
 #define PULSAR_RING_BYTES              (PULSAR_RING_FRAMES * 4)
+/* The card, or the PCI bridge for it, reads past the end of a playback ring before it goes back to the start.
+ * With an IOMMU that is a fault unless something of ours is there. */
+#define PULSAR_RING_GUARD              0x1000                  /* bytes */
 #define PULSAR_COUNTER_MASK            (PULSAR_RING_FRAMES - 1)
 
 #define PULSAR_BRIDGE_DEVICE           1                       /* PCM device number */

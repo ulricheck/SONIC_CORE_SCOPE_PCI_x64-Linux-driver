@@ -11,7 +11,7 @@ static struct pulsar_card card, *chip = &card;
 static struct pci_dev pci;
 static struct snd_card snd;
 static u32 dsp_in[0x200], dsp_out[0x200];      /* what the DSPs read from a playback slot, and send on a capture slot */
-static u32 count;
+static u32 count, beyond;                      /* beyond: reads of memory that is not ours */
 
 /* One sample of the bus master engine. A window keeps the last 128 words, an idle slot repeats them. */
 static void sample(void)
@@ -31,6 +31,9 @@ static void sample(void)
 			ring = (u32 *)(uintptr_t)(e & ~(u32)0x3fff) + ((count + ((e & 0x3ffc) >> 2)) & (len - 1));
 			if (e & 1) { *ring = dsp_out[s]; continue; }
 			*win = *ring;
+			if (!((((uintptr_t)ring >> 2) + 1) & (len - 1))) {      /* the bus reads ahead, over the end of the ring. Seen on the card */
+				beyond += !low_mapped((uintptr_t)ring + 4) || !low_mapped((uintptr_t)ring + 4 + 0xfff);
+			}
 		}
 		dsp_in[s] = *win;
 	}
@@ -298,6 +301,7 @@ int main(void)
 	CHECK(i == 128);
 
 	glide();
+	CHECK(!beyond);
 	pulsar_pcm_quiesce(chip);
 	printf("%s\n", failures ? "FAILED" : "driver bridge: ok");
 	return failures > 0;
