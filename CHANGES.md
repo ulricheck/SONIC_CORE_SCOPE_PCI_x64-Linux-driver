@@ -31,6 +31,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |Feature|Branch, commits|Tested|
 |---|---|---|
 |`load` with `voices` for single modules; voices count in the DSP load|feature/load-voices b5c2def|Card: four voices, a fifth key takes one|
+|`load` with `table`: an atom that is nothing but a table, such as the 64 wavetables, with the words of the user, as `ATOM.dsp#NAME`. Kept in projects, shared on a DSP like any atom. Atoms with inputs, code or a licence are refused. `tables` in `status`|feature/atom-tables, on top of feature/load-voices|Simulated (`tests/test_tables.py`), not yet on a card|
 |Table of board types, the 14 DSP Scope card, `probe` as a careful first start, `--untested`|feature/board-types af4d8e3 to 113d1ee|Card: SCOPE SP boots, analog and ADAT work|
 |A daemon for each card: own socket, saved rack, MIDI client. `--board` for the simulation|feature/second-card cb95ae7|Card: both at once|
 |Sample clock from the word clock input or through the bus cable, `--clock word`|feature/clock-source 6fa6ea6 to f1832c9|Card: both cards follow a 44.1 kHz word clock. **Way back to the own clock: simulated**|
