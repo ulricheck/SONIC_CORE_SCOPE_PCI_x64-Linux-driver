@@ -22,7 +22,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |A module that did not fit left memory reserved|Undone when any part does not fit|feature/midi-devices c4f3fcd|Simulated, in use|
 |The GUI failed with more than 6 DSPs, its keyboard always played the Pulsar II|Load bars from `status`, MIDI client of the window's card|feature/gui-boards e6761b8|Simulated. Window opened on the SCOPE SP by the owner, no sound|
 |An output kept its slot to other DSPs until its module was unloaded, long after the last reader was gone: "sync block full" after many edits|`_take_slot_back`: when a DSP has none left, an idle output goes back to its own word, readers on its DSP follow|fix/spare-sync-slots 8e3c878, on top of feature/glide-delay|Simulated (`tests/test_sync_slots.py`), not yet on a card|
-|The card reads past the end of a playback ring: DMAR faults at the first address behind it, twice a lap. After one of them a SCOPE SP exchanged no more data with the PC, connection likely, not proven|`PULSAR_RING_GUARD`, a mapped page behind every ring|fix/ring-end 8cc8fa5, on top of feature/glide-delay|Faults seen on the card. Fix on the SCOPE SP: the patch that ran when it stopped, three times without a fault. Kernel messages not read yet|
+|The card reads past the end of a playback ring: DMAR faults at the first address behind it, twice a lap. After one of them a SCOPE SP exchanged no more data with the PC, connection likely, not proven|`PULSAR_RING_GUARD`, a mapped page behind every ring|fix/ring-end 8cc8fa5, on top of feature/glide-delay|Faults seen on the card. Fix on the SCOPE SP: the patch that ran when it stopped, three times, no DMAR fault since the start. With the old module hundreds in such a test|
 
 ### Added
 
