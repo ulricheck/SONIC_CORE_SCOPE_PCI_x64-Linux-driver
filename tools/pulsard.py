@@ -26,7 +26,7 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
   load_device file [dsp] [name] [params]  build a device: one node with the device's ports and parameters
   set_param id name value                 set a device parameter in display units (Hz, dB, %...)
 
-The rack is autosaved to /var/lib/snd-pulsar/current-project.json after every change and restored at start.
+The rack is autosaved to /var/lib/snd-pulsar/current-project.json a second after a change and restored at start.
 
 Outputs are numbered async outputs first, then sync outputs (as the DSP module itself numbers them).
 Node "pc_play" is the audio coming from the PC (ALSA playback, 2 sync outputs); "pc_rec" is the audio going
@@ -223,6 +223,9 @@ class Graph:
         self.default_wires = dict(self.wires)
         self.gui = {}                                        # opaque GUI data (layout), kept in projects
         self.state_file = None                               # autosave target (set by main)
+        self.save_after, self.save_latest = 1.0, 5.0         # seconds: after the last change, and after the first unsaved one
+        self._unsaved_since = self._changed_at = None
+        self._file_lock = threading.Lock()
         self.host_words = pdl.HostWords()                    # BAR dwords for DSP async -> host delay times
         self._pc_delay_ok = None
         self._bulk = False                                   # project import: re-plan dynamic devices once at the end
@@ -1298,15 +1301,40 @@ class Graph:
                 errors.append("wire %s.%s -> %s.%s: %s" % (w.get("src"), w.get("out"), w.get("dst"), w.get("in"), e))
 
     def autosave(self):
+        """Called after every change, with the lock held. The whole rack is written, which takes 20 ms for a thousand modules,
+        so not for each of the thousands of commands that build it, but once they pause."""
         if not self.state_file:
             return
-        tmp = self.state_file + ".tmp"
-        try:
-            with open(tmp, "w") as f:
-                json.dump(self.export_project(), f)
-            os.replace(tmp, self.state_file)
-        except OSError:
-            pass
+        self._changed_at = time.monotonic()
+        if self._unsaved_since is None:
+            self._unsaved_since = self._changed_at
+            threading.Thread(target=self._save_later, daemon=True, name="autosave").start()
+
+    def _save_later(self):
+        while True:
+            with self.lock:
+                if self._unsaved_since is None:              # save_now was faster
+                    return
+                left = min(self._changed_at + self.save_after, self._unsaved_since + self.save_latest) - time.monotonic()
+            if left <= 0:
+                return self.save_now()
+            time.sleep(left)
+
+    def save_now(self):
+        """Writes what autosave has not written yet. Without the lock held."""
+        with self._file_lock:                                # one after the other, the later state last
+            with self.lock:
+                if self._unsaved_since is None:
+                    return
+                self._unsaved_since = None
+                text = json.dumps(self.export_project())
+            tmp = self.state_file + ".tmp"
+            try:
+                with open(tmp, "w") as f:
+                    f.write(text)
+                os.replace(tmp, self.state_file)
+            except OSError:
+                pass
 
 
 MUTATING = {"load", "unload", "connect", "disconnect", "set", "reset", "load_project", "set_gui", "load_device",
@@ -1484,6 +1512,7 @@ def main():
         srv.serve_forever()
     finally:
         srv.server_close()
+        graph.save_now()
         try:
             os.unlink(a.socket)
         except OSError:
