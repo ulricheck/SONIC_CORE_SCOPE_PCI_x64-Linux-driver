@@ -385,7 +385,8 @@ static int pulsar_pcm_create(struct pulsar_card *chip, unsigned int device, cons
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &pulsar_pcm_ops);
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &pulsar_pcm_ops);
 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, &chip->pci->dev,
-				       channels * PULSAR_RING_BYTES, channels * PULSAR_RING_BYTES);
+				       channels * PULSAR_RING_BYTES + PULSAR_RING_GUARD,
+				       channels * PULSAR_RING_BYTES + PULSAR_RING_GUARD);
 	/* the card is already registered: register the new device (incl. /proc/asound entries) ... */
 	err = snd_card_register(chip->card);
 	if (err < 0)
