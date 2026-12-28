@@ -1657,12 +1657,32 @@ def _describe_curve(kd, disp):
 
 
 def _topo(res):
-    """Load order: producers before consumers on sync wires (one sample less latency, module_loading.md §5.3)."""
+    """Load order: producers before consumers on sync wires (one sample less latency, module_loading.md §5.3).
+    A loop has to be cut somewhere.  Where it leads through the pair FMS2A -> FMA2S (the device "Feedback") it is cut
+    there: the pair is the delay of one sample that the loop was built for.  Cut before the pair the loop takes
+    two samples: a filter lies an octave too low and rings at half the sample rate."""
     keys = [m["key"] for m in res["modules"]]
     deps = {k: set() for k in keys}
     for w in res["wires"]:
         if w["src_key"] in deps and w["dst_key"] in deps and w["src_key"] != w["dst_key"]:
             deps[w["dst_key"]].add(w["src_key"])
+    file = {m["key"]: (m.get("dsp_file") or "").lower() for m in res["modules"]}
+
+    def needs(k, target):               # does k get anything from target, directly or not?
+        seen, todo = set(), [k]
+        while todo:
+            for d in deps[todo.pop()]:
+                if d == target:
+                    return True
+                if d not in seen:
+                    seen.add(d)
+                    todo.append(d)
+        return False
+    for k in keys:
+        if file[k] == "fma2s.dsp":
+            for d in [d for d in deps[k] if file[d] == "fms2a.dsp"]:
+                if needs(d, k):
+                    deps[k].discard(d)
     out, done = [], set()
 
     def visit(k, stack=()):
