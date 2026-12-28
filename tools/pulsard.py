@@ -291,6 +291,7 @@ class Graph:
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
                 "values": [{"id": n, "in": i, "value": v} for (n, i), v in self.values.items() if self._visible(n)],
+                "feedback_order": True,       # loops of a device are cut at the pair FMS2A, FMA2S
                 "gui": self.gui}
 
     def catalog(self, refresh=False):
