@@ -1613,8 +1613,10 @@ def _close(a, b):
 
 def _under_surface(key):
     """Panel controls live below the device's surface module (pep Surfaces@BasicSurface ...); knobs elsewhere
-    are internal presets of the device."""
-    return any(seg in _SURFACE_KEYS for seg in _prefixes(key))
+    are internal presets of the device.  Some modules of the modular have no surface: their panel is the
+    group ControlChild right below the module itself.  Groups of that name further inside are not a panel."""
+    parts = key.split("/")
+    return (len(parts) == 3 and parts[1] == "ControlChild") or any(seg in _SURFACE_KEYS for seg in _prefixes(key))
 
 
 _SURFACE_KEYS = set()
