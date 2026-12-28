@@ -42,6 +42,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |Signal traces for a scope: node `trace` with 16 inputs, command `trace`, delay kind `PULSAR_DELAY_RECORD` and `PULSAR_IOCTL_DELAY_READ`. The card writes the samples into the PC's memory, no DSP cycles|feature/signal-traces eb371ab, on top of feature/midi-sockets|SCOPE SP: 16 signals, 20 s, no sample missing or wrong; no load measurable. Pulsar II: only started. Simulated (`tests/kernel/run.sh`, `tests/test_traces.py`)|
 |Inputs of modules inside a device as ports: `load_device` with `open`, `device_inputs` in `status`. The device's own wire stays in use until a wire comes and returns after it, so a synth plays by MIDI or by signals. Pads of controls and of the licence module are refused, the licence is checked as before|feature/device-inputs, on top of feature/signal-traces|Card (SCOPE SP): pitch, gate and cutoff of two synths by signals, back to MIDI after the wire is gone. Refusals: simulated (`tests/test_device_inputs.py`)|
 |Gliding delay lines: `PULSAR_DELAY_GLIDE`, a long line in the PC's memory whose time is a signal of the DSPs, sample by sample. Nodes `delay_in` and `delay_out`, eight lines. For modular patches, not a SCOPE atom|feature/glide-delay 9b5949c, ce1cfc7, on top of feature/device-inputs|Card (SCOPE SP): 2,700 to 88,420 samples exact to the sample, glides without a gap. Eight lines at once: interrupt 68 us, 109 us while all glide, 20 us without, every 23 ms. Pulsar II: simulated (`tests/kernel/run.sh`, `tests/test_delay_lines.py`)|
+|Knobs of modular modules that have no surface: the group ControlChild right below the module counts as their panel. No device of the SCOPE 5 installation has one there (543 files compared)|feature/modular-panels 3e832e9|Simulated: two modules of a third party, every knob reaches its input|
 
 ### Compatibility
 
@@ -53,7 +54,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 
 ### Tests
 
-`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
+`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `test_modular_panels.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
 
 ### Before the pull request
 
