@@ -4,9 +4,11 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+import pulsard  # noqa: E402
 import scope_device as sd  # noqa: E402
 
 
@@ -39,6 +41,10 @@ class LoadOrder(unittest.TestCase):
 
     def test_a_loop_without_a_pair_still_loads(self):
         self.assertEqual(sorted(order([("a", "MIX1.dsp"), ("b", "MIX1.dsp")], [("a", "b"), ("b", "a")])), ["a", "b"])
+
+    def test_a_program_can_tell(self):
+        """Before, some filters oscillated at full level: a program may refuse to load them"""
+        self.assertIs(pulsard.Graph.status(mock.MagicMock())["feedback_order"], True)
 
 
 if __name__ == "__main__":
