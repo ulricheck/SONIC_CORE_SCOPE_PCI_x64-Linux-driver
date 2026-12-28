@@ -31,7 +31,7 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
   clock source                            experiment, only with --clock-tests: sample clock from another source
   set_param id name value                 set a device parameter in display units (Hz, dB, %...)
 
-The rack is autosaved to /var/lib/snd-pulsar/current-project.json after every change and restored at start.
+The rack is autosaved to /var/lib/snd-pulsar/current-project.json a second after a change and restored at start.
 
 Outputs are numbered async outputs first, then sync outputs (as the DSP module itself numbers them).
 Nodes "bridge_play" and "bridge_rec" are 16 channels each way of a second PCM device, for programs that work with
@@ -278,6 +278,9 @@ class Graph:
         self.trace_rings = {}                # input of node "trace" -> (capture slot, kernel handle)
         self.gui = {}                                        # opaque GUI data (layout), kept in projects
         self.state_file = None                               # autosave target (set by main)
+        self.save_after, self.save_latest = 1.0, 5.0         # seconds: after the last change, and after the first unsaved one
+        self._unsaved_since = self._changed_at = None
+        self._file_lock = threading.Lock()
         self.host_words = pdl.HostWords()                    # BAR dwords for DSP async -> host delay times
         self._pc_delay_ok = None
         self._bulk = False                                   # project import: re-plan dynamic devices once at the end
@@ -386,7 +389,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"device_inputs": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "dsps": self.dsp_load(),
+        return {"device_inputs": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "tables": True, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -446,19 +449,45 @@ class Graph:
             raise GraphError("no DSP has %d free cycles for %s" % (need, cls.name))
         return best[0]
 
-    def load(self, file, dsp=None, name=None, voices=None):
+    def _table_class(self, file, table):
+        """The atom `file`, "ATOM.dsp#NAME", with the words of `table` in place of its own. Only for atoms that are nothing but a
+        table: no inputs, no code, no licence. NAME belongs to these words: on one DSP, atoms of one name share the memory."""
+        base, _, name = os.path.basename(file).partition("#")
+        if table is None:
+            raise GraphError("%s: the table is missing" % file)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            raise GraphError("a table needs a name: %s#NAME, of letters, digits, _ and -" % base)
+        cls = pm.ModuleClass(os.path.join(self.dsp_dir, base))
+        import pulsar_license as plic
+        data = [s for s in cls.obj.sections if s.name == "seg_dmda" and s.size]
+        if len(data) != 1 or cls.numIn or cls.numSyncOut or any(cls.size[k] for k in pm.PM_SEGS) or plic.needs_unlock(cls):
+            raise GraphError("%s is not a table" % base)
+        try:
+            words = base64.b64decode(table, validate=True)
+        except (ValueError, TypeError) as e:
+            raise GraphError("the table is not base64: %s" % e)
+        if len(words) != 4 * cls.size["seg_dmda"]:
+            raise GraphError("%s has %d words of 4 bytes, not %g" % (base, cls.size["seg_dmda"], len(words) / 4))
+        for n in self.nodes.values():
+            if n.kind == "module" and n.mod.cls.name == base + "#" + name and n.mod.cls.table != table:
+                raise GraphError("%s#%s is another table already" % (base, name))
+        data[0].data = b"".join(words[i:i + 4] + b"\0" for i in range(0, len(words), 4))      # 40 bits each, the last 8 unused
+        cls.name, cls.path, cls.table = base + "#" + name, cls.path + "#" + name, table
+        return cls
+
+    def load(self, file, dsp=None, name=None, voices=None, table=None):
         """`voices`: voice count of a polyphonic atom (MIDI Voice Control, 16MIX, 32ADD ...), limited to what the
-        atom has. Without it the atom keeps its own default, one voice."""
+        atom has. Without it the atom keeps its own default, one voice. `table`: see _table_class."""
         if voices is not None:
             voices = int(voices)
             if voices < 1:
                 raise GraphError("voices must be 1 or more")
         path = os.path.join(self.dsp_dir, os.path.basename(file))
-        cls = pm.ModuleClass(path)
+        cls = pm.ModuleClass(path) if table is None and "#" not in path else self._table_class(file, table)
         if dsp is None:
             dsp = self._pick_dsp(cls, voices)
         try:
-            mod, ops = self.rack.load(path, int(dsp), unlock=self.unlock)
+            mod, ops = self.rack.load(cls, int(dsp), unlock=self.unlock)
         except Exception as e:
             if type(e).__name__ == "LicenseError":
                 raise GraphError("no licence for %s: %s" % (os.path.basename(path), e))
@@ -1380,7 +1409,7 @@ class Graph:
 
     def peek(self, req):
         """Debug: read DSP words. {dsp, addr, count} or {id, [key], pad: in|ao|so, index, [count]}; for inputs also the
-        word the input points at."""
+        word the input points at. An output that another DSP reads is read in its slot, its own word is not written any more."""
         n = self.node(req["id"]) if "id" in req else None
         if n is not None and req.get("key"):
             n = self.node(n.dev["inner"][req["key"]])
@@ -1400,9 +1429,11 @@ class Graph:
         else:
             dsp, addr = int(req["dsp"]), int(req["addr"])
         out = []
+        slots = {addr - int(req.get("index", 0)) + j: slot for j, slot in enumerate(n.mod.sync_slots) if slot >= 0} if n is not None and req.get("pad", "so") == "so" else {}
         for k in range(min(64, int(req.get("count", 1)))):
-            v = self.b.get_value(dsp, addr + k)
-            row = {"dsp": dsp, "addr": addr + k, "value": v}
+            at = slots.get(addr + k, addr + k)
+            v = self.b.get_value(dsp, at)
+            row = {"dsp": dsp, "addr": at, "value": v}
             if n is not None and req.get("pad") == "in" and 0 < v < 0x10000:
                 row["points_to"] = self.b.get_value(dsp, v)
             out.append(row)
@@ -1657,7 +1688,8 @@ class Graph:
     # ---- projects
     def export_project(self):
         mods = [dict({"id": n.id, "file": n.mod.cls.name, "dsp": n.dsp, "title": n.title},
-                     **({"voices": n.mod.voices} if getattr(n.mod, "voices", None) else {}))
+                     **({"voices": n.mod.voices} if getattr(n.mod, "voices", None) else {}),
+                     **({"table": n.mod.cls.table} if getattr(n.mod.cls, "table", None) else {}))
                 for n in self.nodes.values() if n.kind == "module" and not n.fixed and n.parent is None]
         mods += [dict({"id": n.id, "device": n.dev["file"], "title": n.title, "params": n.dev["params"],
                        # dynamic / multi-DSP devices are placed again when they are rebuilt
@@ -1697,7 +1729,7 @@ class Graph:
                     ids[m["id"]] = self.load_device(m["device"], m.get("dsp"), m.get("title"), m.get("params"),
                                                     m.get("structure"), m.get("voices"), m.get("open"))
                 else:
-                    ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"), m.get("voices"))
+                    ids[m["id"]] = self.load(m["file"], m.get("dsp"), m.get("title"), m.get("voices"), m.get("table"))
             except Exception as e:                           # keep going: report what could not be restored
                 errors.append("module %s (%s): %s" % (m.get("title"), m.get("file") or m.get("device"), e))
         mapped = lambda nid: ids.get(nid, nid)
@@ -1733,15 +1765,40 @@ class Graph:
                 errors.append("wire %s.%s -> %s.%s: %s" % (w.get("src"), w.get("out"), w.get("dst"), w.get("in"), e))
 
     def autosave(self):
+        """Called after every change, with the lock held. The whole rack is written, which takes 20 ms for a thousand modules,
+        so not for each of the thousands of commands that build it, but once they pause."""
         if not self.state_file:
             return
-        tmp = self.state_file + ".tmp"
-        try:
-            with open(tmp, "w") as f:
-                json.dump(self.export_project(), f)
-            os.replace(tmp, self.state_file)
-        except OSError:
-            pass
+        self._changed_at = time.monotonic()
+        if self._unsaved_since is None:
+            self._unsaved_since = self._changed_at
+            threading.Thread(target=self._save_later, daemon=True, name="autosave").start()
+
+    def _save_later(self):
+        while True:
+            with self.lock:
+                if self._unsaved_since is None:              # save_now was faster
+                    return
+                left = min(self._changed_at + self.save_after, self._unsaved_since + self.save_latest) - time.monotonic()
+            if left <= 0:
+                return self.save_now()
+            time.sleep(left)
+
+    def save_now(self):
+        """Writes what autosave has not written yet. Without the lock held."""
+        with self._file_lock:                                # one after the other, the later state last
+            with self.lock:
+                if self._unsaved_since is None:
+                    return
+                self._unsaved_since = None
+                text = json.dumps(self.export_project())
+            tmp = self.state_file + ".tmp"
+            try:
+                with open(tmp, "w") as f:
+                    f.write(text)
+                os.replace(tmp, self.state_file)
+            except OSError:
+                pass
 
 
 MUTATING = {"load", "unload", "connect", "disconnect", "set", "reset", "load_project", "set_gui", "load_device",
@@ -1766,7 +1823,7 @@ class Handler(socketserver.StreamRequestHandler):
                     elif cmd == "catalog":
                         res = {"modules": g.catalog(bool(req.get("refresh")))}
                     elif cmd == "load":
-                        res = {"id": g.load(req["file"], req.get("dsp"), req.get("name"), req.get("voices"))}
+                        res = {"id": g.load(req["file"], req.get("dsp"), req.get("name"), req.get("voices"), req.get("table"))}
                     elif cmd == "unload":
                         g.unload(req["id"])
                         res = {}
@@ -1944,6 +2001,7 @@ def main():
         srv.serve_forever()
     finally:
         srv.server_close()
+        graph.save_now()
         try:
             os.unlink(a.socket)
         except OSError:

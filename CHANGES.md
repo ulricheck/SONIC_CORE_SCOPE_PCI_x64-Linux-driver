@@ -22,13 +22,16 @@ When you add something: one entry here, with the branch, the reason and how it w
 |A module that did not fit left memory reserved|Undone when any part does not fit|feature/midi-devices c4f3fcd|Simulated, in use|
 |The GUI failed with more than 6 DSPs, its keyboard always played the Pulsar II|Load bars from `status`, MIDI client of the window's card|feature/gui-boards e6761b8|Simulated. Window opened on the SCOPE SP by the owner, no sound|
 |An output kept its slot to other DSPs until its module was unloaded, long after the last reader was gone: "sync block full" after many edits|`_take_slot_back`: when a DSP has none left, an idle output goes back to its own word, readers on its DSP follow|fix/spare-sync-slots 8e3c878, on top of feature/glide-delay|Simulated (`tests/test_sync_slots.py`), not yet on a card|
-|The card reads past the end of a playback ring: DMAR faults at the first address behind it, twice a lap. After one of them a SCOPE SP exchanged no more data with the PC, connection likely, not proven|`PULSAR_RING_GUARD`, a mapped page behind every ring|fix/ring-end 8cc8fa5, on top of feature/glide-delay|Faults seen on the card. Fix: test with a card made of memory, module builds. **Not on a card yet**|
+|Building a large rack took most of a minute: the whole rack was written to the state file after every command, 20 ms each for a thousand modules|Written by a thread one second after the last change, at the latest five seconds after the first, and when the daemon ends. A crash can lose the last seconds|fix/autosave-load 83f44c7|Simulated (`tests/test_autosave.py`): a rack of 9 voices unfinished after 20 s before, 5.8 s after. Not yet on a card|
+|`peek` of an output showed an old value while another DSP was reading it: the output had moved to its slot|`peek` reads the slot|fix/peek-moved-output, on top of fix/spare-sync-slots|Wrong value seen on the card. Fix simulated (`tests/test_sync_slots.py`)|
+|The card reads past the end of a playback ring: DMAR faults at the first address behind it, twice a lap. After one of them a SCOPE SP exchanged no more data with the PC, connection likely, not proven|`PULSAR_RING_GUARD`, a mapped page behind every ring|fix/ring-end 8cc8fa5, on top of feature/glide-delay|Faults seen on the card. Fix on the SCOPE SP: the patch that ran when it stopped, three times, no DMAR fault since the start. With the old module hundreds in such a test|
 
 ### Added
 
 |Feature|Branch, commits|Tested|
 |---|---|---|
 |`load` with `voices` for single modules; voices count in the DSP load|feature/load-voices b5c2def|Card: four voices, a fifth key takes one|
+|`load` with `table`: an atom that is nothing but a table, such as the 64 wavetables, with the words of the user, as `ATOM.dsp#NAME`. Kept in projects, shared on a DSP like any atom. Atoms with inputs, code or a licence are refused. `tables` in `status`|feature/atom-tables, on top of feature/load-voices|`tests/test_tables.py`. Card: 41 values of an own table|
 |Table of board types, the 14 DSP Scope card, `probe` as a careful first start, `--untested`|feature/board-types af4d8e3 to 113d1ee|Card: SCOPE SP boots, analog and ADAT work|
 |A daemon for each card: own socket, saved rack, MIDI client. `--board` for the simulation|feature/second-card cb95ae7|Card: both at once|
 |Sample clock from the word clock input or through the bus cable, `--clock word`|feature/clock-source 6fa6ea6 to f1832c9|Card: both cards follow a 44.1 kHz word clock. **Way back to the own clock: simulated**|
@@ -39,6 +42,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |Signal traces for a scope: node `trace` with 16 inputs, command `trace`, delay kind `PULSAR_DELAY_RECORD` and `PULSAR_IOCTL_DELAY_READ`. The card writes the samples into the PC's memory, no DSP cycles|feature/signal-traces eb371ab, on top of feature/midi-sockets|SCOPE SP: 16 signals, 20 s, no sample missing or wrong; no load measurable. Pulsar II: only started. Simulated (`tests/kernel/run.sh`, `tests/test_traces.py`)|
 |Inputs of modules inside a device as ports: `load_device` with `open`, `device_inputs` in `status`. The device's own wire stays in use until a wire comes and returns after it, so a synth plays by MIDI or by signals. Pads of controls and of the licence module are refused, the licence is checked as before|feature/device-inputs, on top of feature/signal-traces|Card (SCOPE SP): pitch, gate and cutoff of two synths by signals, back to MIDI after the wire is gone. Refusals: simulated (`tests/test_device_inputs.py`)|
 |Gliding delay lines: `PULSAR_DELAY_GLIDE`, a long line in the PC's memory whose time is a signal of the DSPs, sample by sample. Nodes `delay_in` and `delay_out`, eight lines. For modular patches, not a SCOPE atom|feature/glide-delay 9b5949c, ce1cfc7, on top of feature/device-inputs|Card (SCOPE SP): 2,700 to 88,420 samples exact to the sample, glides without a gap. Eight lines at once: interrupt 68 us, 109 us while all glide, 20 us without, every 23 ms. Pulsar II: simulated (`tests/kernel/run.sh`, `tests/test_delay_lines.py`)|
+|Knobs of modular modules that have no surface: the group ControlChild right below the module counts as their panel. No device of the SCOPE 5 installation has one there (543 files compared)|feature/modular-panels 3e832e9|Simulated: two modules of a third party, every knob reaches its input|
 
 ### Compatibility
 
@@ -50,7 +54,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 
 ### Tests
 
-`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
+`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `test_modular_panels.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
 
 ### Before the pull request
 
