@@ -1228,6 +1228,7 @@ class Graph:
         external wires and the parameter values)."""
         self._teardown(n)
         p = self._plan(n.dev["path"], n.dev["switch_values"], n.dev.get("voices"), n.dev.get("open"))
+        p = self._all_ports(n, p)
         n.dev.update(plan=p, params_list=self._params_list(p), host_funcs=self._host_funcs(p))
         for q in n.dev["params_list"]:                       # controls that appear with a switch
             n.dev["params"].setdefault(q["name"], q.get("default"))
@@ -1700,26 +1701,34 @@ class Graph:
             if c["key"] in added or oc.get((c["key"], c["in"])) != raw:
                 self.set_value(inner[c["key"]], c["in"], raw)
         old_t = {q["name"]: q.get("targets") or [] for q in old["ports"] if q["dir"] == "in"}
-        n.dev["plan"] = new
+        n.dev["plan"] = new = self._all_ports(n, new)
         n.dev["params_list"] = self._params_list(new)
         for q in n.dev["params_list"]:                       # controls that appear with a switch
             n.dev["params"].setdefault(q["name"], q.get("default"))
         n.dev["host_funcs"] = self._host_funcs(new)
         n.dev["dsps"] = sorted({self.nodes[x].dsp for x in inner.values() if self.nodes[x].dsp is not None})
-        for k, name in enumerate(n.dev["in_names"]):
-            new_t = next((q.get("targets") or [] for q in new["ports"] if q["dir"] == "in" and q["name"] == name), [])
+        targets = {q["name"]: q.get("targets") or [] for q in new["ports"] if q["dir"] == "in"}
+        for name in n.dev["in_names"]:                       # all of these first: another port may have them now
             for key, i in old_t.get(name, []):
-                if [key, i] not in [list(t) for t in new_t] and key in inner:
+                if [key, i] not in [list(t) for t in targets.get(name, [])] and key in inner:
                     self._link(None, inner[key], i)
+        for k, name in enumerate(n.dev["in_names"]):
             w = self.wires.get((n.id, k))
             ep = self._src_ep(*w) if w else None
-            for key, i in new_t:
+            for key, i in targets.get(name, []):
                 self._link(ep if w else self._own_source(n, inner[key], i), inner[key], i)
         self._push_host_funcs(n)
         for name in sorted(n.dev.get("user_params") or ()):
             if name in n.dev["params"] and any(q["name"] == name for q in n.dev["params_list"]):
                 self.set_param(n.id, name, n.dev["params"][name], _reapply=True)
         self._refresh_from(n.id)
+
+    def _all_ports(self, n, p):
+        """`p` with every port the device was loaded with. A switch can take one away (Mono): it keeps its number and its wire, and leads
+        nowhere until it is back."""
+        there = {(q["dir"], q["name"]) for q in p["ports"]}
+        gone = [dict(q, target=None, targets=[], passthrough_from=None) for q in n.dev["plan"]["ports"] if (q["dir"], q["name"]) not in there]
+        return dict(p, ports=p["ports"] + gone) if gone else p
 
     def _restructure(self, nid):
         """Dynamic devices (factory mixers): a channel exists while one of its pads is connected (RouteByContext
