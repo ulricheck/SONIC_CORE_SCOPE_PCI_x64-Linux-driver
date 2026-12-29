@@ -140,7 +140,7 @@ def sim_sleep_ms(ms):
 # ---- constants (add near the top)
 PPLATE_ID = 2                              # backplateID -> PPlate (FUN_10c09d80)
 PPLATE_NBITS_W, PPLATE_NBITS_R = 11, 16    # PPlate vt+0 / vt+4
-COMM_BASE = 0xC080                         # pluto vt+0xf8; TCB block = COMM_BASE + 0x20*dsp
+COMM_BASE = 0xC080                         # pluto vt+0xf8; TCB block = COMM_BASE + sync_span*dsp
 RATE_BITS = {48000: 0x2, 44100: 0x4, 32000: 0x6}
 FSCALE = {48000: 0x40000000, 44100: 0x3ACCCCCC, 32000: 0x2AAAAAAA,
           88200: 0x75999999, 96000: 0x80000000}
@@ -262,8 +262,9 @@ class ClockMixin:
         return self.bar.rd(SRAM + mbox)
 
     def tcb_init(self):                                # pluto vt+0x10 / tail of vt+0x6c
-        for d in range(self.type.num_dsp):
-            if not self.sysmsg(d, 0xB, 3, COMM_BASE + 0x20 * d):
+        # The OS starts with blocks 0x20 apart. From the last one down none lands on another that has not moved yet.
+        for d in reversed(range(self.type.num_dsp)):
+            if not self.sysmsg(d, 0xB, 3, COMM_BASE + self.type.sync_span * d):
                 raise LoaderError("timeout waiting for acknowledge from dsp %d (sysmsg 0xB)" % d)
 
     def chains_init(self):                             # FUN_10c446b0 -> pluto vt+8 FUN_10c3be00
@@ -322,7 +323,7 @@ class ClockMixin:
         for d in range(self.type.num_dsp):
             self.set_value(d, self.syms[d]["FScale"], fs)
             self.set_value(d, self.syms[d]["asRatio"], ratio)
-            if not self.sysmsg(d, 0xB, 3, COMM_BASE + 0x20 * d):
+            if not self.sysmsg(d, 0xB, 3, COMM_BASE + self.type.sync_span * d):
                 raise LoaderError("timeout waiting for acknowledge from dsp %d (sysmsg 0xB)" % d)
         self.resync_clock()                            # FUN_10c44870
         w = self.get_value(0, self.syms[0]["wclk"])
