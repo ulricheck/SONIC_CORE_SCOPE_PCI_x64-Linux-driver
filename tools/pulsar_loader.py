@@ -898,15 +898,14 @@ def set_route(bar, rate, block, play_slots=(), cap_slots=()):
         fcntl.ioctl(bar.fd, req, buf)
 
 
-BRIDGE_PLAY_SLOTS = tuple(range(0x182, 0x192))   # channels of the second PCM device, behind the stereo pair
+BRIDGE_PLAY_SLOTS = tuple(range(0x182, 0x1C2))   # channels of the second PCM device, behind the stereo pair
 
 
 def bridge_ioctl(play_slots, cap_slots):
-    """PULSAR_IOCTL_SET_BRIDGE: request number and struct pulsar_bridge_route. Capture slot 0: nothing connected."""
-    n = len(BRIDGE_PLAY_SLOTS)
-    ps = list(play_slots) + [0] * (n - len(play_slots))
-    cs = list(cap_slots) + [0] * (n - len(cap_slots))
-    buf = struct.pack("<II%dH%dHI" % (n, n), len(play_slots), len(cap_slots), *ps, *cs, 0)
+    """PULSAR_IOCTL_SET_BRIDGE: request number and struct pulsar_bridge_route. Capture slot 0: nothing connected.
+    The size is part of the number: a driver with another PULSAR_BRIDGE_CHANNELS says ENOTTY."""
+    n = len(play_slots)
+    buf = struct.pack("<II%dH%dHI" % (n, n), n, n, *play_slots, *cap_slots, 0)
     return (1 << 30) | (len(buf) << 16) | (ord("P") << 8) | 0x05, buf
 
 

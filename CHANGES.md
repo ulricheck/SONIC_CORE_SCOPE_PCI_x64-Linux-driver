@@ -25,6 +25,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |Building a large rack took most of a minute: the whole rack was written to the state file after every command, 20 ms each for a thousand modules|Written by a thread one second after the last change, at the latest five seconds after the first, and when the daemon ends. A crash can lose the last seconds|fix/autosave-load 83f44c7|Simulated (`tests/test_autosave.py`): a rack of 9 voices unfinished after 20 s before, 5.8 s after. Not yet on a card|
 |`peek` of an output showed an old value while another DSP was reading it: the output had moved to its slot|`peek` reads the slot|fix/peek-moved-output, on top of fix/spare-sync-slots|Wrong value seen on the card. Fix simulated (`tests/test_sync_slots.py`)|
 |The card reads past the end of a playback ring: DMAR faults at the first address behind it, twice a lap. After one of them a SCOPE SP exchanged no more data with the PC, connection likely, not proven|`PULSAR_RING_GUARD`, a mapped page behind every ring|fix/ring-end 8cc8fa5, on top of feature/glide-delay|Faults seen on the card. Fix on the SCOPE SP: the patch that ran when it stopped, three times, no DMAR fault since the start. With the old module hundreds in such a test|
+|Feedback loops inside SCOPE devices took two samples instead of one: the load order cut them before the pair FMS2A, FMA2S, which is meant to be the delay. A filter lay an octave too low, had a second resonance at half the sample rate and oscillated there at full scale. 62 devices of a SCOPE installation were ordered so, among them delays, flangers, reverbs and synths|`_topo` cuts at the pair, `feedback_order` in `status`|fix/feedback-order|Fault and new order measured on a card (one pole: 388 Hz before, 754 Hz after, 739 wanted; a four-pole filter 161 and 323 Hz, 321 wanted). Of the 62 devices none measured|
 
 ### Added
 
@@ -38,6 +39,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |SCOPE devices with a note input, `voices`, licence checked as before. Each on one DSP|feature/midi-devices 438664f, b084d89|Card: EZSynth and miniscope, pitch, bend, release|
 |MIDI input on every DSP that has a synth, `midi_any_dsp` in `status`|feature/midi-devices e60d8d1|Card: twelve synths on seven DSPs|
 |Second PCM device "Pulsar2 DSP Bridge": 16 channels each way between a program and any DSP, nodes `bridge_play` and `bridge_rec`, `PULSAR_IOCTL_SET_BRIDGE`|feature/bridge-pcm 9e8f622|Card (SCOPE SP): 16 channels bit exact and in the same sample, 100 s, 898 samples there and back with blocks of 256. Changing the route while running and killed programs: simulated (`tests/kernel/run.sh`)|
+|64 instead of 16 bridge channels each way (`PULSAR_BRIDGE_CHANNELS`). A program opens the first 16 or more. The gliding delay lines moved from slots 0x1B0 to 0x1C2|feature/bridge-64 13b36a1, on top of fix/ring-end|Simulated (`tests/kernel/run.sh`, `tests/test_bridge.py`). Module builds without warnings. How many run cleanly on a card: not measured|
 |MIDI IN and OUT sockets of the card as an ALSA port, "Pulsar2 MIDI Socket" or "Scope MIDI Socket", `midi_sockets` in `status`|feature/midi-sockets ff4b75f, on top of feature/bridge-pcm|Card: both cards at once, cable between them: notes, clock, SysEx of 302 bytes, 1000 controllers at the speed of the cable, all bytes right both ways|
 |Signal traces for a scope: node `trace` with 16 inputs, command `trace`, delay kind `PULSAR_DELAY_RECORD` and `PULSAR_IOCTL_DELAY_READ`. The card writes the samples into the PC's memory, no DSP cycles|feature/signal-traces eb371ab, on top of feature/midi-sockets|SCOPE SP: 16 signals, 20 s, no sample missing or wrong; no load measurable. Pulsar II: only started. Simulated (`tests/kernel/run.sh`, `tests/test_traces.py`)|
 |Inputs of modules inside a device as ports: `load_device` with `open`, `device_inputs` in `status`. The device's own wire stays in use until a wire comes and returns after it, so a synth plays by MIDI or by signals. Pads of controls and of the licence module are refused, the licence is checked as before|feature/device-inputs, on top of feature/signal-traces|Card (SCOPE SP): pitch, gate and cutoff of two synths by signals, back to MIDI after the wire is gone. Refusals: simulated (`tests/test_device_inputs.py`)|
@@ -47,17 +49,18 @@ When you add something: one entry here, with the branch, the reason and how it w
 ### Compatibility
 
 - The register writes of a Pulsar II boot are unchanged up to feature/board-types (compared in simulation). After it: the slot windows are cleared, and the route of the bridge is set.
-- New ioctls, no existing one changed. New daemon with an old module: runs without the bridge, traces and gliding delay lines.
+- New ioctls, no existing one changed. New daemon with an old module: runs without the bridge, traces and gliding delay lines. With a module that has 16 bridge channels it uses those. An old daemon finds no bridge in a new module: update both.
 - Four more modules on DSP0 of cards with a P-Plate: 6 cycles, about 370 words of program and 360 of data memory. Not with `--no-midi`.
 - A Scope card is not started without `--untested`.
 - Controllers do not work in SCOPE synths: M_C_IO7 needs messages of a SCOPE host and is left out.
 
 ### Tests
 
-`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `test_modular_panels.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
+`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `test_modular_panels.py`, `test_load_order.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
 
 ### Before the pull request
 
+- [ ] 64 bridge channels on both cards: 16, 32, 48, 64, bit exact, time in the interrupt
 - [ ] Bridge: several hours, and on the Pulsar II
 - [ ] Playback pointer: the card fetches a ring section up to about 5 samples after its counter has reached it. A program that lets ALSA silence what has been played (`silence_size` = boundary) loses words at section starts. Seen on the card. Report the pointer a little later, or document it
 - [ ] MIDI sockets with a real keyboard

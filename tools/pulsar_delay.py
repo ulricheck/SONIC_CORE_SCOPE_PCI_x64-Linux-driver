@@ -27,7 +27,7 @@ KIND_4K, KIND_32K, KIND_256K, KIND_ER = 0, 1, 2, 3
 KIND_RECORD = 4                   # not an atom: a ring to read, see record_alloc()
 RECORD_LEN, RECORD_MAX = 0x8000, 0x7000
 KIND_GLIDE = 5                    # not an atom: a long line whose time is a signal, see glide_alloc()
-GLIDE_SLOTS = list(range(0x1B0, 0x1B8))     # playback slots of the lines; delays of SCOPE devices take the lowest free ones
+GLIDE_SLOTS = list(range(0x1C2, 0x1CA))     # playback slots of the lines, behind the bridge; delays of SCOPE devices take the lowest free ones
 KIND_NAMES = {KIND_4K: "4k", KIND_32K: "32k", KIND_256K: "256k", KIND_ER: "er"}
 
 LAT = 0x82                 # engine round trip DSP -> host ring -> DSP (scScope.sys FUN_180010440) [C]

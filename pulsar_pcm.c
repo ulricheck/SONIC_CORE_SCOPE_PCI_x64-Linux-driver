@@ -51,12 +51,12 @@ static void stream_clear_windows(struct pulsar_card *chip, struct pulsar_stream 
 			memset_io(chip->iobase + PULSAR_SLOT_WIN(st->slots[c]), 0, 0x200);
 }
 
-static void ring_clear(struct pulsar_stream *st, u32 mask)
+static void ring_clear(struct pulsar_stream *st, u64 mask)
 {
 	unsigned int c;
 
 	for (c = 0; c < st->channels; c++)
-		if (mask & BIT(c))
+		if (mask & BIT_ULL(c))
 			memset(st->substream->runtime->dma_area + c * PULSAR_RING_BYTES, 0, PULSAR_RING_BYTES);
 }
 
@@ -178,7 +178,8 @@ static int pulsar_pcm_open(struct snd_pcm_substream *ss)
 
 	runtime->hw = pulsar_pcm_hw;
 	runtime->hw.rate_min = runtime->hw.rate_max = r->rate;
-	runtime->hw.channels_min = runtime->hw.channels_max = channels;
+	runtime->hw.channels_min = bridge ? min_t(unsigned int, channels, PULSAR_BRIDGE_LEAST) : channels;
+	runtime->hw.channels_max = channels;
 
 	err = snd_pcm_hw_constraint_single(runtime, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, PULSAR_RING_FRAMES);
 	if (err < 0)
@@ -203,6 +204,7 @@ static int pulsar_pcm_close(struct snd_pcm_substream *ss)
 
 static int pulsar_pcm_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_params *hw)
 {
+	struct pulsar_card *chip = snd_pcm_substream_chip(ss);
 	dma_addr_t addr = ss->runtime->dma_addr;
 
 	/* the slot entry keeps flags in the low 14 bits and the engine is 32-bit */
@@ -210,6 +212,9 @@ static int pulsar_pcm_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_
 		dev_err(ss->pcm->card->dev, "DMA ring at %pad is not 16 KB aligned below 4 GB\n", &addr);
 		return -ENOMEM;
 	}
+	spin_lock_irq(&chip->reg_lock);
+	to_stream(ss)->channels = params_channels(hw);
+	spin_unlock_irq(&chip->reg_lock);
 	return 0;
 }
 
@@ -246,7 +251,7 @@ static int pulsar_pcm_prepare(struct snd_pcm_substream *ss)
 	st->clear = 0;
 	st->clear_mask = 0;
 	if (st == &chip->bridge_cap)		/* channels without a slot read as silence */
-		ring_clear(st, ~0u);
+		ring_clear(st, ~0ull);
 	spin_unlock_irqrestore(&chip->reg_lock, flags);
 	return 0;
 }
@@ -478,23 +483,23 @@ static bool bridge_ok(struct pulsar_card *chip, const struct pulsar_bridge_route
 static void bridge_move_capture(struct pulsar_card *chip, const u16 *old, const u16 *new, unsigned int n)
 {
 	struct pulsar_stream *st = &chip->bridge_cap;
-	u32 lost = 0;
+	u64 lost = 0;
 	unsigned int c;
 
 	for (c = 0; c < n; c++)
 		if (old[c] && old[c] != new[c]) {
 			slot_write(chip, old[c], PULSAR_SLOT_IDLE);
-			lost |= BIT(c);
+			lost |= BIT_ULL(c);
 		}
 	if (!st->substream || !st->live)
 		return;
-	for (c = 0; c < n; c++)
+	for (c = 0; c < min(n, st->channels); c++)	/* no ring beyond the open ones */
 		if (new[c] && old[c] != new[c]) {
 			slot_write(chip, new[c],
 				   lower_32_bits(st->substream->runtime->dma_addr + c * PULSAR_RING_BYTES) |
 				   PULSAR_SLOT_CAPTURE);
-			lost &= ~BIT(c);
-			st->clear_mask &= ~BIT(c);
+			lost &= ~BIT_ULL(c);
+			st->clear_mask &= ~BIT_ULL(c);
 		}
 	/* what is left in a ring would be heard again and again */
 	if (lost) {

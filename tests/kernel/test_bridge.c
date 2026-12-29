@@ -46,8 +46,10 @@ static void sample(void)
 static void samples(int n) { while (n--) sample(); }
 static void to_wrap(void) { do sample(); while (count & 0xfff); samples(1); }
 
+static unsigned int only;                      /* so many channels are opened, 0: all */
 static struct snd_pcm_substream *open_pcm(struct snd_pcm *pcm, int stream, int *err)
 {
+	struct snd_pcm_hw_params hw;
 	struct snd_pcm_substream *s = calloc(1, sizeof(*s));
 
 	s->pcm = pcm; s->stream = stream; s->runtime = calloc(1, sizeof(*s->runtime));
@@ -57,7 +59,9 @@ static struct snd_pcm_substream *open_pcm(struct snd_pcm *pcm, int stream, int *
 	s->runtime->dma_area = low_memory(pcm->bytes);
 	s->runtime->dma_addr = (uintptr_t)s->runtime->dma_area;
 	memset(s->runtime->dma_area, 0x55, pcm->bytes);
-	CHECK(!pcm->ops[stream]->hw_params(s, NULL) && !pcm->ops[stream]->prepare(s));
+	hw.channels = only ? only : s->runtime->hw.channels_max;
+	CHECK(hw.channels >= s->runtime->hw.channels_min && hw.channels <= s->runtime->hw.channels_max);
+	CHECK(!pcm->ops[stream]->hw_params(s, &hw) && !pcm->ops[stream]->prepare(s));
 	return s;
 }
 static void start(struct snd_pcm_substream *s) { spinlock_t *l = &chip->reg_lock; (void)l; s->pcm->ops[s->stream]->trigger(s, SNDRV_PCM_TRIGGER_START); s->state = SNDRV_PCM_STATE_RUNNING; }
@@ -156,6 +160,54 @@ static void glide(void)
 	CHECK(!pulsar_delay_free(chip, a.handle));
 }
 
+/* As many channels as the bridge has. A program may open only the first of them. */
+static void wide(void)
+{
+	enum { N = PULSAR_BRIDGE_CHANNELS };
+	struct pulsar_bridge_route r = {.play_channels = N, .cap_channels = N}, small = bridge16();
+	struct snd_pcm_substream *play, *cap;
+	int err, c, i;
+
+	CHECK(N == 64);
+	for (c = 0; c < N; c++) r.play_slot[c] = 0x182 + c;
+	r.cap_slot[8] = 0xa8; dsp_out[0xa8] = 108;
+	CHECK(!pulsar_pcm_set_bridge(chip, &r) && header_count() == N + 2 && chip->slot_end == 0x182 + N);
+	play = open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_PLAYBACK, &err); CHECK(!err && play->runtime->hw.channels_min == 16);
+	cap = open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_CAPTURE, &err); CHECK(!err);
+	for (c = 0; c < N; c++) { CHECK(ring(cap, c)[7] == 0); for (i = 0; i < 0x1000; i++) ring(play, c)[i] = (c + 1) << 16 | i; }
+	start(play); start(cap); to_wrap(); samples(100);
+	for (c = 0; c < N; c++) CHECK(dsp_in[0x182 + c] == (u32)((c + 1) << 16 | 100));
+	/* 32 further than another one: neither is taken for the other */
+	r.cap_slot[40] = 0xb0; dsp_out[0xb0] = 140; r.cap_slot[N - 1] = 0xb1; dsp_out[0xb1] = 163;
+	CHECK(!pulsar_pcm_set_bridge(chip, &r));
+	samples(0x1000);
+	CHECK(ring(cap, 8)[5] == 108 && ring(cap, 40)[5] == 140 && ring(cap, N - 1)[5] == 163);
+	r.cap_slot[40] = 0;
+	CHECK(!pulsar_pcm_set_bridge(chip, &r) && ring(cap, 40)[9] == 0 && ring(cap, 8)[9] == 108);
+	ring(cap, 40)[9] = 140;                                               /* was on its way */
+	samples(2 * 1024 + 1);
+	CHECK(ring(cap, 40)[9] == 0 && ring(cap, 8)[9] == 108 && ring(cap, N - 1)[9] == 163);
+	close_pcm(play); close_pcm(cap); samples(5000);
+
+	/* the first sixteen: the card reads and writes nothing beyond them */
+	only = 16;
+	play = open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_PLAYBACK, &err); CHECK(!err);
+	cap = open_pcm(chip->bridge_pcm, SNDRV_PCM_STREAM_CAPTURE, &err); CHECK(!err);
+	for (c = 0; c < N; c++) for (i = 0; i < 0x1000; i++) ring(play, c)[i] = (c + 1) << 16 | i;
+	memset(ring(cap, 16), 0x33, (N - 16) * PULSAR_RING_BYTES);
+	start(play); start(cap); to_wrap(); samples(0x1000 + 100);
+	for (c = 0; c < N; c++) CHECK(dsp_in[0x182 + c] == (c < 16 ? (u32)((c + 1) << 16 | 100) : 0));
+	r.cap_slot[41] = 0xb2; dsp_out[0xb2] = 141;                             /* a wire to a channel nobody opened */
+	CHECK(!pulsar_pcm_set_bridge(chip, &r)); samples(0x1000);
+	r.cap_slot[N - 1] = 0;
+	CHECK(!pulsar_pcm_set_bridge(chip, &r)); samples(0x1000);
+	CHECK(ring(cap, 8)[5] == 108);
+	for (c = 16; c < N; c++) for (i = 0; i < 0x1000; i++) if (ring(cap, c)[i] != 0x33333333) { CHECK(!"written beyond the open channels"); c = N; break; }
+	close_pcm(play); close_pcm(cap); samples(5000);
+	only = 0;
+	CHECK(!pulsar_pcm_set_bridge(chip, &small) && header_count() == 18);
+}
+
 int main(void)
 {
 	struct pulsar_bridge_route r = bridge16(), bad;
@@ -177,7 +229,7 @@ int main(void)
 	bad = r; bad.cap_slot[3] = 0x52; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
 	bad = r; bad.cap_slot[3] = bad.cap_slot[9] = 0x70; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
 	bad = r; bad.cap_slot[3] = 0x20; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
-	bad = r; bad.play_channels = 17; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
+	bad = r; bad.play_channels = PULSAR_BRIDGE_CHANNELS + 1; CHECK(pulsar_pcm_set_bridge(chip, &bad) == -EINVAL);
 	CHECK(!chip->bridge_pcm);
 
 	{ struct pulsar_pcm_route nine = ROUTE; nine.play_channels = 9; CHECK(pulsar_pcm_set_route(chip, &nine) == -EINVAL); }
@@ -300,6 +352,7 @@ int main(void)
 	for (i = 0; i < 128; i++) { sample(); if (dsp_in[0x186]) break; }
 	CHECK(i == 128);
 
+	wide();
 	glide();
 	CHECK(!beyond);
 	pulsar_pcm_quiesce(chip);
