@@ -86,7 +86,7 @@ struct pulsar_stream {
 	bool running;                     /* slots live, periods are being reported */
 	bool live;                        /* slot entries point at our ring */
 	u8 clear;                         /* blocks until the windows (playback) or the rings in clear_mask are zeroed */
-	u32 clear_mask;                   /* capture channels that lost their slot */
+	u64 clear_mask;                   /* capture channels that lost their slot */
 };
 
 struct pulsar_card {

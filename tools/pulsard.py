@@ -34,7 +34,7 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
 The rack is autosaved to /var/lib/snd-pulsar/current-project.json after every change and restored at start.
 
 Outputs are numbered async outputs first, then sync outputs (as the DSP module itself numbers them).
-Nodes "bridge_play" and "bridge_rec" are 16 channels each way of a second PCM device, for programs that work with
+Nodes "bridge_play" and "bridge_rec" are 64 channels each way of a second PCM device, for programs that work with
 the graph. An output can feed one channel only.
 Node "trace" has 16 inputs for a scope. What is wired there the card writes into rings of 743 ms (44.1 kHz) by itself:
   trace in [since]                        samples of these inputs since a position: {from, to, data: [base64 of
@@ -161,6 +161,7 @@ class Node:
         self.id, self.kind, self.title, self.mod, self.dsp, self.fixed = nid, kind, title, mod, dsp, fixed
         self.parent = None          # device node id for the DSP modules inside a device
         self.dev = None             # device data (kind == "device")
+        self.channels = 16          # bridge_play, bridge_rec, trace
         self.pcd = None             # pulsar_delay.PcDelay (kind == "pc_delay", inside a device)
 
     def _ports(self, direction):
@@ -170,7 +171,7 @@ class Node:
                 for k, n in enumerate(names)]
 
     def _channels(self):
-        return [{"index": i, "name": str(i + 1), "sync": True} for i in range(len(pl.BRIDGE_PLAY_SLOTS))]
+        return [{"index": i, "name": str(i + 1), "sync": True} for i in range(self.channels)]
 
     def inputs(self):
         if self.kind == "device":
@@ -533,23 +534,26 @@ class Graph:
     # ---- the bridge: channels between a program on the PC and any DSP (second PCM device, pulsar_uapi.h SET_BRIDGE)
     def start_bridge(self):
         """False when the driver has no bridge: an older one, or a program that does not let go of the old stream."""
-        n = len(pl.BRIDGE_PLAY_SLOTS)
         # An idle slot repeats its window of 128 words, random after power-on
         for slot in pl.BRIDGE_PLAY_SLOTS:
             for k in range(0x80):
                 self.b.bar.wr(pl.SRAM + 0x80 * slot + k, 0)
+        n = len(pl.BRIDGE_PLAY_SLOTS)
         for tries in range(20):
             try:
-                pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS, [0] * n)
+                pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS[:n], [0] * n)
                 break
             except OSError as e:
+                if e.errno == errno.ENOTTY and n > 16:      # a driver of the time when there were 16
+                    n = 16
+                    continue
                 if e.errno != errno.EBUSY or tries == 19:
                     print("pulsard: no bridge channels: %s" % e, flush=True)
                     return False
                 time.sleep(.1)
         self.bridge_cap = [0] * n
-        self.add_node("bridge_play", "Bridge Playback", fixed=True, nid="bridge_play")
-        self.add_node("bridge_rec", "Bridge Record", fixed=True, nid="bridge_rec")
+        for nid, title in (("bridge_play", "Bridge Playback"), ("bridge_rec", "Bridge Record")):
+            self.nodes[self.add_node(nid, title, fixed=True, nid=nid)].channels = n
         return True
 
     def _capture_slot(self, ep):
@@ -656,7 +660,7 @@ class Graph:
         want = list(self.bridge_cap)
         want[ch] = slot
         if want != self.bridge_cap:
-            pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS, want)
+            pl.set_bridge(self.b.bar, pl.BRIDGE_PLAY_SLOTS[:len(want)], want)
             self.bridge_cap = want
 
     def _refresh_from(self, dev):
@@ -1862,7 +1866,7 @@ def main():
     except Exception as e:
         print("pulsard: licence not loaded: %s" % e, flush=True)
     if graph.start_bridge():
-        print("pulsard: %d bridge channels each way (PCM device 1)" % len(pl.BRIDGE_PLAY_SLOTS), flush=True)
+        print("pulsard: %d bridge channels each way (PCM device 1)" % len(graph.bridge_cap), flush=True)
     if graph.start_traces():
         print("pulsard: signal traces", flush=True)
     if graph.start_delay_lines():

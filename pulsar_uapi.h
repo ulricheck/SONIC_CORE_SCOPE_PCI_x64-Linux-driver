@@ -80,7 +80,8 @@ struct pulsar_msg {
  * the channel is silent. While a stream is open cap_slot may change, the rest gives EBUSY.
  * Closing the hwdep device ends the streams, open() fails until the next SET_BRIDGE.
  */
-#define PULSAR_BRIDGE_CHANNELS 16
+#define PULSAR_BRIDGE_CHANNELS 64
+#define PULSAR_BRIDGE_LEAST    16     /* a program opens at least so many, or all there are. The rest is silent */
 
 struct pulsar_bridge_route {
 	__u32 play_channels;

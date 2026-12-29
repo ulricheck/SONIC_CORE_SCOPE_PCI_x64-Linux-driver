@@ -19,6 +19,9 @@ typedef u64 dma_addr_t; typedef u64 resource_size_t; typedef unsigned long snd_p
 #define __user
 #define KBUILD_MODNAME "test"
 #define BIT(n) (1u << (n))
+#define spin_lock_irq(l) spin_lock(l)
+#define spin_unlock_irq(l) spin_unlock(l)
+#define BIT_ULL(n) (1ull << (n))
 #define GFP_KERNEL 0
 #define S32_MIN INT32_MIN
 #define U32_MAX UINT32_MAX
@@ -114,7 +117,8 @@ enum { SNDRV_PCM_HW_PARAM_BUFFER_SIZE, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, SNDRV_DMA
 #define SNDRV_PCM_RATE_KNOT 0
 struct snd_pcm_hardware { unsigned info, formats, rates, rate_min, rate_max, channels_min, channels_max, buffer_bytes_max, period_bytes_min, period_bytes_max, periods_min, periods_max; };
 struct snd_pcm_runtime { struct snd_pcm_hardware hw; dma_addr_t dma_addr; unsigned char *dma_area; };
-struct snd_pcm_hw_params { int x; };
+struct snd_pcm_hw_params { unsigned channels; };
+#define params_channels(p) ((p)->channels)
 struct snd_pcm_substream;
 struct snd_pcm_ops {
 	int (*open)(struct snd_pcm_substream *); int (*close)(struct snd_pcm_substream *);
