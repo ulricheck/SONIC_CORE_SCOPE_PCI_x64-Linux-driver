@@ -80,6 +80,37 @@ class GraphError(Exception):
     pass
 
 
+class _Room:
+    """Free program and data memory of a DSP while modules are being placed. Code is there once for all of a kind."""
+    SPARE = .9                                  # free memory is in pieces
+
+    def __init__(self, dsp, dsp_dir):
+        self.free = [int(self.SPARE * sum(n for _, n in h.free_ranges())) for h in (dsp.pm, dsp.dm)]
+        self.dsp_dir, self.kinds = dsp_dir, {os.path.basename(m.cls.path) for m in dsp.modules}
+
+    def need(self, mods):
+        """Words of program and data memory"""
+        import scope_device as sd
+        pm_, dm, seen = 0, 0, set(self.kinds)
+        for m in mods:
+            c = sd.module_class(self.dsp_dir, m["dsp_file"]) if m.get("dsp_file") else None
+            if c is None or isinstance(c, Exception):
+                continue
+            pm_, dm = pm_ + c.size["seg_sync"], dm + c.size["seg_mod"]
+            if m["dsp_file"] not in seen:
+                seen.add(m["dsp_file"])
+                pm_ += c.size["seg_pmco"] + c.size["seg_asyn"] + c.size["seg_exit"]
+                dm += c.size["seg_dmda"]
+        return pm_, dm
+
+    def fits(self, mods):
+        return all(n <= f for n, f in zip(self.need(mods), self.free))
+
+    def take(self, mods):
+        self.free = [f - n for n, f in zip(self.need(mods), self.free)]
+        self.kinds |= {m["dsp_file"] for m in mods if m.get("dsp_file")}
+
+
 class _NeedRebuild(Exception):
     """A dynamic device grew past its DSP: rebuild it instead of adding the new modules elsewhere."""
 
@@ -1236,10 +1267,20 @@ class Graph:
     def _sync_slots_left(self, d):
         return self._fresh_slots(self.rack.dsp[d]) + len(self._slot_pool.get(d, ())) + len(self._idle_slots(d))
 
+    def _control_wires(self, p):
+        """Wires of a plan whose source is an async output: values, messages, addresses of tables."""
+        import scope_device as sd
+        file = {m["key"]: m["dsp_file"] for m in p["modules"] if m.get("dsp_file")}
+        for w in p["wires"]:
+            if w["src_key"] in file and w["dst_key"] in file:
+                c = sd.module_class(self.dsp_dir, file[w["src_key"]])
+                if not isinstance(c, Exception) and w["out"] < c.numAsyncOut:
+                    yield w
+
     def _place(self, p, mods, dsp=None, name="device", prefer=None, grow=False):
         """DSP of every plan module in `mods`: fixed modules keep theirs; the rest goes on one DSP when it fits
         (least loaded, DSP0/1 last), else the device tree is split over several DSPs (whole sub-trees first,
-        so a mixer channel stays together).  Cross-DSP sync wires need a slot in the source DSP's sync block."""
+        so a mixer channel stays together; never between modules that a control wire joins).  Cross-DSP sync wires need a slot in the source DSP's sync block."""
         import scope_device as sd
         budget = CORE_CLOCK / self.rate * (1 - CYCLE_RESERVE)
         load = {d: self._dsp_cycles(d) for d in range(len(self.rack.dsp))}
@@ -1275,70 +1316,103 @@ class Graph:
         last = len(self.rack.dsp) - 1
         if len(p.get("pc_delays") or []) > 8 and load[last] + need <= budget:
             return dict(out, **{m["key"]: last for m in free})
-        fits = [d for d in order if load[d] + need <= budget]
+        room = {d: _Room(self.rack.dsp[d], self.dsp_dir) for d in load}
+        fits = [d for d in order if load[d] + need <= budget and room[d].fits(free)]
         near = [d for d in (prefer or ()) if d in fits]        # a growing device stays where it is
         if grow and not near:
             raise _NeedRebuild()                 # place the whole device again (split by sub-trees)
         if near or fits:
             d = near[0] if near else min(fits, key=lambda x: (load[x], order.index(x)))
             return dict(out, **{m["key"]: d for m in free})
-        # split: tree of module keys
-        root = {"mods": [], "kids": {}, "cyc": 0}
-        for m in free:
-            node = root
-            for comp in m["key"].split("/")[1:]:
-                node = node["kids"].setdefault(comp, {"mods": [], "kids": {}, "cyc": 0})
-            node["mods"].append(m)
+        # split: tree of module keys. What a control wire joins is one item and stays together: such a wire between DSPs is not safe
+        # (tables are passed by address, that only means something on one DSP).
+        parent = {m["key"]: m["key"] for m in free}
 
-        def total(nd):
-            nd["cyc"] = sum(x["cycles"] or 0 for x in nd["mods"]) + sum(total(k) for k in nd["kids"].values())
-            return nd["cyc"]
+        def top(k):
+            while parent[k] != k:
+                k = parent[k]
+            return k
+
+        for w in self._control_wires(p):
+            if w["src_key"] in parent and w["dst_key"] in parent:
+                parent[top(w["src_key"])] = top(w["dst_key"])
+        units = {}
+        for m in free:
+            units.setdefault(top(m["key"]), []).append(m)
+        root = {"units": [], "kids": {}}
+        for u in units.values():
+            paths = [m["key"].split("/")[1:] for m in u]
+            node = root
+            for comp in (os.path.commonprefix(paths) if len(u) > 1 else paths[0]):
+                node = node["kids"].setdefault(comp, {"units": [], "kids": {}})
+            node["units"].append(u)
+        wired = {}
+        for w in p["wires"]:
+            for a, b in ((w["src_key"], w["dst_key"]), (w["dst_key"], w["src_key"])):
+                wired.setdefault(a, []).append(b)
 
         def leaves(nd):
-            return list(nd["mods"]) + [x for k in nd["kids"].values() for x in leaves(k)]
+            return [m for u in nd["units"] for m in u] + [m for k in nd["kids"].values() for m in leaves(k)]
 
         used = [d for d in (prefer or ()) if d in load]
+        left = {d: self._sync_slots_left(d) for d in load}
+        for m in mods:
+            if m["key"] in out:
+                room[out[m["key"]]].take([m])
+        readers, feeds = {}, {}                  # (module, output) -> its readers; module -> the outputs that it reads
+        for w in p["wires"]:
+            readers.setdefault((w["src_key"], w["out"]), set()).add(w["dst_key"])
+            feeds.setdefault(w["dst_key"], set()).add((w["src_key"], w["out"]))
+        outs = {}
+        for o in readers:
+            outs.setdefault(o[0], set()).add(o)
+        to_pc = {tuple(x["input"]) for x in p.get("pc_delays") or [] if x.get("input")}
+        for o in to_pc:
+            outs.setdefault(o[0], set()).add(o)
+            readers.setdefault(o, set())
+        sent = {d: set() for d in load}          # outputs with a slot, by DSP
 
-        def pick(c):
-            cands = [d for d in used if load[d] + c <= budget] or \
-                    sorted((d for d in order if d not in used and load[d] + c <= budget), key=lambda x: load[x])
-            return cands[0] if cands else None
+        def slots(ms, d):
+            """Outputs that need a slot once `ms` are on `d`, by DSP. Control wires stay inside `ms`."""
+            here, new = {m["key"] for m in ms}, {}
+            for k in here:
+                for o in outs.get(k, ()):
+                    if o in to_pc or any(q not in here and out.get(q, d) != d for q in readers[o]):
+                        new.setdefault(d, set()).add(o)
+                for o in feeds.get(k, ()):
+                    if o[0] not in here and out.get(o[0], d) != d:
+                        new.setdefault(out[o[0]], set()).add(o)
+            return new
+
+        def put(ms):
+            c = sum(m["cycles"] or 0 for m in ms)
+            cands = [d for d in order if load[d] + c <= budget and room[d].fits(ms)
+                     and all(len(sent[x] | o) <= left[x] for x, o in slots(ms, d).items())]
+            if not cands:
+                return False
+            near = [out[k] for m in ms for k in wired.get(m["key"], ()) if k in out]       # each wire to another DSP costs a slot
+            d = min(cands, key=lambda x: (x not in used, -near.count(x), load[x], order.index(x)))
+            for x, o in slots(ms, d).items():
+                sent[x] |= o
+            for m in ms:
+                out[m["key"]] = d
+            load[d] += c
+            room[d].take(ms)
+            if d not in used:
+                used.append(d)
+            return True
 
         def assign(nd):
-            d = pick(nd["cyc"])
-            if d is not None:
-                for x in leaves(nd):
-                    out[x["key"]] = d
-                load[d] += nd["cyc"]
-                if d not in used:
-                    used.append(d)
+            if put(leaves(nd)):
                 return
-            if not nd["kids"]:
-                if len(nd["mods"]) > 1:
-                    for x in nd["mods"]:
-                        assign({"mods": [x], "kids": {}, "cyc": x["cycles"] or 0})
-                    return
-                raise GraphError("no DSP has %d free cycles for %s (%s)" % (nd["cyc"], nd["mods"][0]["key"], name))
-            for x in nd["mods"]:
-                assign({"mods": [x], "kids": {}, "cyc": x["cycles"] or 0})
+            for u in nd["units"]:
+                if not put(u):
+                    raise GraphError("no DSP has room for %s (%s): %d cycles, %d words of data memory, and its wires to other DSPs"
+                                     % (u[0]["key"], name, sum(m["cycles"] or 0 for m in u), room[order[0]].need(u)[1]))
             for k in nd["kids"].values():
                 assign(k)
 
-        total(root)
         assign(root)
-        # cross-DSP sync outputs per source DSP
-        cls_of = {m["key"]: m for m in mods}
-        need_slots = {}
-        for w in p["wires"]:
-            sk, dk = w["src_key"], w["dst_key"]
-            if sk in out and dk in out and out[sk] != out[dk]:
-                c = sd.module_class(self.dsp_dir, cls_of[sk]["dsp_file"])
-                if not isinstance(c, Exception) and w["out"] >= c.numAsyncOut:
-                    need_slots.setdefault(out[sk], set()).add((sk, w["out"]))
-        for d, sl in need_slots.items():
-            if len(sl) > self._sync_slots_left(d):
-                raise GraphError("%s does not fit: %d cross-DSP sync wires from DSP%d, %d slots left"
-                                 % (name, len(sl), d, self._sync_slots_left(d)))
         return out
 
     def _load_builtin(self, file, dsp, title, params):
@@ -1552,6 +1626,14 @@ class Graph:
                 raise GraphError("%s: %s; restoring the device failed too (%s), remove it" % (n.id, e, e2))
             raise GraphError("%s: change undone: %s" % (n.id, e))
 
+    def _stay_together(self, p, inner, place, wires=None):
+        """A control wire that a change brings must not lead to another DSP: then the whole device is placed again."""
+        at = dict({k: self.nodes[i].dsp for k, i in inner.items()}, **place)
+        for w in self._control_wires(p):
+            a, b = at.get(w["src_key"]), at.get(w["dst_key"])
+            if a is not None and b is not None and a != b and (wires is None or w in wires):
+                raise _NeedRebuild()
+
     def _replan_diff(self, n):
         import scope_device as sd
         old = n.dev["plan"]
@@ -1577,9 +1659,11 @@ class Graph:
         for k in removed:
             self.unload(inner.pop(k), _inner=True)
         # modules that got voices
+        place = {}
         if added:
             place = self._place(new, [new_mods[k] for k in added], None, new["name"], prefer=n.dev.get("dsps"),
                                 grow=True)
+            self._stay_together(new, inner, place)
             for k in added:
                 nid = self.load(new_mods[k]["dsp_file"], place[k], k.split("/")[-1])
                 self.nodes[nid].parent = n.id
@@ -1589,6 +1673,7 @@ class Graph:
                                            if x["key"] in added or ov.get(x["key"]) != x["voices"]})
         self._set_tables(new, inner, only=set(added))
         disc, conn = sd.rewire(old, new)
+        self._stay_together(new, inner, {}, conn)
         for dk, i in disc:
             if dk in inner and dk not in added:
                 self._link(None, inner[dk], i)
