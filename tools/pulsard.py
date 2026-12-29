@@ -39,6 +39,9 @@ the graph. An output can feed one channel only.
 Node "trace" has 16 inputs for a scope. What is wired there the card writes into rings of 743 ms (44.1 kHz) by itself:
   trace in [since]                        samples of these inputs since a position: {from, to, data: [base64 of
                                           little endian 32-bit samples, null when nothing is wired]}. Go on with `to`
+  export id out                           the DSP writes each new value of this control output into the card's memory: {word}
+  read_words words                        their values, 32 bits each. Asks no DSP, so hundreds cost next to nothing
+  unexport id out                         ends it, as does unload
 Nodes "delay_in" and "delay_out" are eight long delay lines in the PC's memory for modular patches. Line k: sound at input
 2k, its time at input 2k + 1 as a signal (full scale is 2^20 samples), output k. It glides to a new time.
 Node "pc_play" is the audio coming from the PC (ALSA playback, 2 sync outputs); "pc_rec" is the audio going
@@ -283,6 +286,7 @@ class Graph:
         self._unsaved_since = self._changed_at = None
         self._file_lock = threading.Lock()
         self.host_words = pdl.HostWords()                    # BAR dwords for DSP async -> host delay times
+        self.exported = {}                   # (node, control output) -> its word there, see export()
         self._pc_delay_ok = None
         self._bulk = False                                   # project import: re-plan dynamic devices once at the end
         self._slot_pool = {d.dspno: [] for d in self.rack.dsp}
@@ -400,7 +404,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"device_inputs": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "tables": True, "dsps": self.dsp_load(),
+        return {"device_inputs": True, "host_values": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "tables": True, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -840,6 +844,8 @@ class Graph:
             self._free_pc_delay(n)
         else:
             self.execute(self._unload_mod(n.mod))
+        for k in [k for k in self.exported if k[0] == nid]:
+            self.host_words.release(self.exported.pop(k))
         for k in [k for k in self.values if k[0] == nid]:
             self.values.pop(k)
         del self.nodes[nid]
@@ -1454,6 +1460,34 @@ class Graph:
             out.append(row)
         return out
 
+    def export(self, nid, out):
+        """From now on the DSP writes each new value of this control output into a word of the card's memory. -> which.
+        The PC reads it there without asking the DSP."""
+        n = self.node(nid)
+        if n.kind != "module" or not 0 <= out < n.mod.cls.numAsyncOut:
+            raise GraphError("%s: only control outputs of modules can be sent to the PC" % nid)
+        if (nid, out) in self.exported:
+            return self.exported[nid, out]
+        word, nothing = self.host_words.alloc(), 0x80000001
+        self.b.bar.wr(pl.SRAM + word, nothing)
+        self.execute(pdl.export_to_host(self.rack, n.mod, out, word))
+        now = self.b.get_value(n.mod.dsp, n.mod.seg_mod + n.mod.cls.off_async_out(out))     # only changes are sent
+        if self.b.bar.rd(pl.SRAM + word) == nothing:
+            self.b.bar.wr(pl.SRAM + word, now)
+        self.exported[nid, out] = word
+        return word
+
+    def unexport(self, nid, out):
+        if (nid, out) in self.exported:
+            self.execute(pdl.unexport_host(self.rack, self.node(nid).mod, out, self.exported[nid, out]))
+            self.host_words.release(self.exported.pop((nid, out)))
+
+    def read_words(self, words):
+        known = set(self.exported.values())
+        if not known.issuperset(words):
+            raise GraphError("no such value")
+        return [self.b.bar.rd(pl.SRAM + w) for w in words]
+
     def clock(self, source):
         """Experiment: other clock source, see ClockMixin.clock_source. Sound stops for a moment."""
         if not self.clock_tests:
@@ -1860,6 +1894,13 @@ class Handler(socketserver.StreamRequestHandler):
                         res = {"words": g.peek(req)}
                     elif cmd == "trace":
                         res = g.trace(req["in"], req.get("since"))
+                    elif cmd == "export":
+                        res = {"word": g.export(req["id"], int(req["out"]))}
+                    elif cmd == "unexport":
+                        g.unexport(req["id"], int(req["out"]))
+                        res = {}
+                    elif cmd == "read_words":
+                        res = {"values": g.read_words(req["words"])}
                     elif cmd == "clock":
                         res = g.clock(req["source"])
                     elif cmd == "presets":
