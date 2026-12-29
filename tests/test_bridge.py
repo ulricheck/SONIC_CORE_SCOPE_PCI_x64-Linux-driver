@@ -38,10 +38,10 @@ class Bridge(unittest.TestCase):
         for board in ("scope", "pulsar2"):
             g = self.graph(board)
             st = {n["id"]: n for n in g.status()["nodes"]}
-            self.assertEqual(len(st["bridge_play"]["outputs"]), 16)
-            self.assertEqual(len(st["bridge_rec"]["inputs"]), 16)
+            self.assertEqual(len(st["bridge_play"]["outputs"]), 64)
+            self.assertEqual(len(st["bridge_rec"]["inputs"]), 64)
             self.assertTrue(all(st[k]["fixed"] and st[k]["dsp"] is None for k in ("bridge_play", "bridge_rec")))
-            self.assertEqual(self.told, [([0x182 + k for k in range(16)], [0] * 16)])
+            self.assertEqual(self.told, [([0x182 + k for k in range(64)], [0] * 64)])
 
     def test_absent_without_the_driver(self):
         g = self.graph(bridge=False)
@@ -49,6 +49,25 @@ class Bridge(unittest.TestCase):
             with mock.patch.object(pl, "set_bridge", side_effect=no):
                 self.assertFalse(g.start_bridge())
         self.assertNotIn("bridge_play", g.nodes)
+
+    def test_a_driver_with_sixteen(self):
+        g = self.graph(bridge=False)
+        told = []
+
+        def old(bar, play, cap):
+            if len(pl.bridge_ioctl(play, cap)[1]) != 76:     # the size is part of the request
+                raise OSError(25, "ENOTTY")
+            told.append(list(cap))
+        with mock.patch.object(pl, "set_bridge", side_effect=old):
+            self.assertTrue(g.start_bridge())
+            a = self.load(g, 3)
+            g.connect("bridge_play", 15, a, 0)
+            g.connect(a, 0, "bridge_rec", 15)
+            with self.assertRaises(pulsard.GraphError):
+                g.connect("bridge_play", 16, a, 0)
+        st = {n["id"]: n for n in g.status()["nodes"]}
+        self.assertEqual((len(st["bridge_play"]["outputs"]), len(st["bridge_rec"]["inputs"])), (16, 16))
+        self.assertTrue(told[-1][15])
 
     def test_waits_for_a_program_that_lets_go(self):
         g = self.graph(bridge=False)
@@ -62,11 +81,11 @@ class Bridge(unittest.TestCase):
         a, b = self.load(g, 3), self.load(g, 9)
         with mock.patch.object(g.rack, "link_input", wraps=g.rack.link_input) as link:
             g.connect("bridge_play", 0, a, 0)
-            g.connect("bridge_play", 15, b, 0)
-        self.assertEqual([c.args[2] for c in link.call_args_list], [0xC304, 0xC322])
+            g.connect("bridge_play", 63, b, 0)
+        self.assertEqual([c.args[2] for c in link.call_args_list], [0xC304, 0xC382])
         self.assertEqual(len(self.told), 1)              # the card sends every channel anyway
         with self.assertRaises(pulsard.GraphError):
-            g.connect("bridge_play", 16, a, 0)
+            g.connect("bridge_play", 64, a, 0)
         g.disconnect(a, 0)
         g.unload(b)
         self.assertFalse([w for w in g.wires.values() if w[0] == "bridge_play"])
@@ -75,21 +94,21 @@ class Bridge(unittest.TestCase):
         g = self.graph()
         a, b = self.load(g, 3), self.load(g, 9)
         g.connect(a, 0, "bridge_rec", 0)
-        g.connect(b, 0, "bridge_rec", 15)
-        for ch, nid in ((0, a), (15, b)):
+        g.connect(b, 0, "bridge_rec", 63)
+        for ch, nid in ((0, a), (63, b)):
             self.assertEqual(self.cap()[ch], (g.nodes[nid].mod.sync_slots[0] - 0xC000) // 2)
             self.assertTrue(0x40 <= self.cap()[ch] < 0x180)
-        self.assertEqual(self.cap()[1:15], [0] * 14)
-        self.assertIn({"src": b, "out": 0, "dst": "bridge_rec", "in": 15}, g.status()["wires"])
-        g.connect(b, 0, "bridge_rec", 15)                # the same again
+        self.assertEqual(self.cap()[1:63], [0] * 62)
+        self.assertIn({"src": b, "out": 0, "dst": "bridge_rec", "in": 63}, g.status()["wires"])
+        g.connect(b, 0, "bridge_rec", 63)                # the same again
         with self.assertRaisesRegex(pulsard.GraphError, "one channel"):
             g.connect(a, 0, "bridge_rec", 1)
         self.assertNotIn(("bridge_rec", 1), g.wires)
-        g.disconnect("bridge_rec", 15)
-        self.assertEqual(self.cap()[15], 0)
+        g.disconnect("bridge_rec", 63)
+        self.assertEqual(self.cap()[63], 0)
         n = len(self.told)
         g.unload(a)
-        self.assertEqual(self.told[n][1], [0] * 16)       # silent before the module goes
+        self.assertEqual(self.told[n][1], [0] * 64)       # silent before the module goes
         g.connect(b, 0, "bridge_rec", 0)
 
     def test_what_cannot_go_to_the_pc(self):
@@ -102,7 +121,7 @@ class Bridge(unittest.TestCase):
         with self.assertRaisesRegex(pulsard.GraphError, "one channel"):   # the stereo device has it
             g.connect(ani, 0, "bridge_rec", 0)
         with self.assertRaises(pulsard.GraphError):
-            g.connect(a, 0, "bridge_rec", 16)
+            g.connect(a, 0, "bridge_rec", 64)
         with self.assertRaises(pulsard.GraphError):
             g.set_value("bridge_rec", 0, 1)
         with self.assertRaises(pulsard.GraphError):
@@ -128,7 +147,7 @@ class Bridge(unittest.TestCase):
         g.connect(a, 0, "bridge_rec", 7)
         p = g.export_project()
         g.reset()
-        self.assertEqual(self.cap(), [0] * 16)
+        self.assertEqual(self.cap(), [0] * 64)
         self.assertFalse(g.import_project(p)["errors"])
         self.assertTrue(self.cap()[7])
         self.assertIn("bridge_play", [w[0] for w in g.wires.values()])
@@ -140,11 +159,11 @@ class Bridge(unittest.TestCase):
             h = f.read()
         n = int(re.search(r"PULSAR_BRIDGE_CHANNELS (\d+)", h).group(1))
         self.assertEqual(n, len(pl.BRIDGE_PLAY_SLOTS))
-        req, buf = pl.bridge_ioctl(pl.BRIDGE_PLAY_SLOTS, [0] * 15 + [0x70])
+        req, buf = pl.bridge_ioctl(pl.BRIDGE_PLAY_SLOTS, [0] * 63 + [0x70])
         self.assertEqual(len(buf), 12 + 4 * n)
         self.assertEqual(req, 1 << 30 | len(buf) << 16 | ord("P") << 8 | 5)
-        v = struct.unpack("<II16H16HI", buf)
-        self.assertEqual((v[0], v[1], v[2], v[17], v[33], v[34]), (16, 16, 0x182, 0x191, 0x70, 0))
+        v = struct.unpack("<II64H64HI", buf)
+        self.assertEqual((v[0], v[1], v[2], v[65], v[129], v[130]), (64, 64, 0x182, 0x1C1, 0x70, 0))
 
 
 if __name__ == "__main__":
