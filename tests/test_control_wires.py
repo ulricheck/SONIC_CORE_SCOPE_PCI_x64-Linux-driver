@@ -18,6 +18,9 @@ def find(name):
     return next(iter(glob.glob(os.path.join(md.DEVICES, "**", name + ".dev"), recursive=True)), None)
 
 
+FIT_BOTH = "SC-Ambience", "SC-Inverse"       # the other two have too many wires for the SCOPE SP, whose blocks end earlier
+
+
 @unittest.skipUnless(find("SC-Plate"), "needs the installed SCOPE devices")
 class ControlWires(unittest.TestCase):
     graph = md.MidiDevices.graph
@@ -39,11 +42,26 @@ class ControlWires(unittest.TestCase):
 
     def test_large_effects_on_an_empty_card(self):
         for name in ("SC-Chorus-Delay", "SC-Ambience", "SC-Inverse", "SC-Plate"):
-            for board in ("scope", "pulsar2") if name != "SC-Plate" else ("pulsar2",):   # too many wires for the SCOPE SP, whose blocks end earlier
+            for board in ("scope", "pulsar2") if name in FIT_BOTH else ("pulsar2",):
                 with self.subTest(name=name, board=board):
                     bad, dsps = self.parted(*self.load(name, board))
                     self.assertEqual(bad, 0)
                     self.assertGreater(dsps, 1)
+
+    def test_its_outputs_can_go_to_other_dsps(self):                      # else it loads and nobody can hear it
+        for name in ("SC-Chorus-Delay", *FIT_BOTH, "Hexa Chorus S", "Pitch Shifter S"):
+            for board in ("scope", "pulsar2") if name != "SC-Chorus-Delay" else ("pulsar2",):
+                with self.subTest(name=name, board=board):
+                    g, dev = self.load(name, board)
+                    used = {g.nodes[i].dsp for i in g.nodes[dev].dev["inner"].values()} - {None}
+                    for i, o in enumerate(g.nodes[dev].outputs()):
+                        if o["sync"]:
+                            for d in {min(set(range(len(g.rack.dsp))) - used, default=0), min(used)}:
+                                g.connect(dev, i, g.load("2NIX.dsp", d), 0)
+
+    def test_refused_if_its_output_would_reach_no_other_dsp(self):        # it fitted, but with its output on a DSP whose slots it had all taken
+        with self.assertRaisesRegex(pulsard.GraphError, "its wires to other DSPs"):
+            self.load("SC-Chorus-Delay", "scope")
 
     def test_effects_on_a_busy_card(self):                               # they would fit on one DSP, but none has the room
         for name in ("GRAPHEQ M", "PSY Q", "MasterVerb Pro", "AutoWah S"):

@@ -1379,8 +1379,10 @@ class Graph:
         outs = {}
         for o in readers:
             outs.setdefault(o[0], set()).add(o)
-        to_pc = {tuple(x["input"]) for x in p.get("pc_delays") or [] if x.get("input")}
-        for o in to_pc:
+        # to the PC, or an output of the device: whoever is wired to it later may be on another DSP
+        leaves_it = {tuple(x["input"]) for x in p.get("pc_delays") or [] if x.get("input")}
+        leaves_it |= {tuple(q["target"]) for q in p["ports"] if q["dir"] == "out" and q.get("sync") and q.get("target")}
+        for o in leaves_it:
             outs.setdefault(o[0], set()).add(o)
             readers.setdefault(o, set())
         sent = {d: set() for d in load}          # outputs with a slot, by DSP
@@ -1390,7 +1392,7 @@ class Graph:
             here, new = {m["key"] for m in ms}, {}
             for k in here:
                 for o in outs.get(k, ()):
-                    if o in to_pc or any(q not in here and out.get(q, d) != d for q in readers[o]):
+                    if o in leaves_it or any(q not in here and out.get(q, d) != d for q in readers[o]):
                         new.setdefault(d, set()).add(o)
                 for o in feeds.get(k, ()):
                     if o[0] not in here and out.get(o[0], d) != d:
