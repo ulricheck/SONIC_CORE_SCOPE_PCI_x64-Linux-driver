@@ -39,6 +39,8 @@ the graph. An output can feed one channel only.
 Node "trace" has 16 inputs for a scope. What is wired there the card writes into rings of 743 ms (44.1 kHz) by itself:
   trace in [since]                        samples of these inputs since a position: {from, to, data: [base64 of
                                           little endian 32-bit samples, null when nothing is wired]}. Go on with `to`
+  peek_many [[dsp, address], ...] [seconds]
+                                          words of the DSPs, 32 bits each, as many as the time allows
   export id out                           the DSP writes each new value of this control output into the card's memory: {word}
   read_words words                        their values, 32 bits each. Asks no DSP, so hundreds cost next to nothing
   unexport id out                         ends it, as does unload
@@ -404,7 +406,7 @@ class Graph:
         return n is not None and n.parent is None
 
     def status(self):
-        return {"device_inputs": True, "host_values": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "tables": True, "dsps": self.dsp_load(),
+        return {"device_inputs": True, "host_values": True, "peek_many": True, "midi_any_dsp": self.midi_fifo is not None, "midi_sockets": self.midi_sockets is not None, "board": self.b.type.name, "rate": self.rate, "tables": True, "dsps": self.dsp_load(),
                 "nodes": [n.describe() for n in self.nodes.values() if n.parent is None],
                 "wires": [{"src": s_, "out": o, "dst": d, "in": i} for (d, i), (s_, o) in self.wires.items()
                           if self._visible(d) and self._visible(s_)],
@@ -1460,6 +1462,17 @@ class Graph:
             out.append(row)
         return out
 
+    def peek_many(self, at, seconds=.005):
+        """The words at [dsp, address], as many of them as the time allows, at least one. For lights: go on with the rest later."""
+        if any(not 0 <= d < len(self.rack.dsp) or not 0 <= a < 0x10000 for d, a in at):
+            raise GraphError("no such place in a DSP")
+        out, end = [], time.monotonic() + min(float(seconds), .02)
+        for d, a in at:
+            out.append(self.b.get_value(d, a))
+            if time.monotonic() >= end:
+                break
+        return out
+
     def export(self, nid, out):
         """From now on the DSP writes each new value of this control output into a word of the card's memory. -> which.
         The PC reads it there without asking the DSP."""
@@ -1894,6 +1907,8 @@ class Handler(socketserver.StreamRequestHandler):
                         res = {"words": g.peek(req)}
                     elif cmd == "trace":
                         res = g.trace(req["in"], req.get("since"))
+                    elif cmd == "peek_many":
+                        res = {"values": g.peek_many(req["at"], req.get("seconds", .005))}
                     elif cmd == "export":
                         res = {"word": g.export(req["id"], int(req["out"]))}
                     elif cmd == "unexport":
