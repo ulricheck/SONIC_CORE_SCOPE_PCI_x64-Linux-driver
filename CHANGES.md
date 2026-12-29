@@ -49,6 +49,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 |More signals from one DSP to others: 28 on a Pulsar II, 18 on a Scope card, 12 on both before. The blocks lie further apart from the boot on (`BoardType.sync_span`), so no neighbour has to move. `sync_slots` in `status` says how many. What the bus carries at the sample rate is counted, too: at 96 kHz it is full before the blocks are|feature/wider-sync-blocks, on top of integration|Simulated (`tests/test_sync_slots.py`, `tests/test_boards.py`). Card: all outputs of all DSPs at once on both cards, every word right, blocks of 64 and 256|
 |Values of control outputs for the PC without asking a DSP: `export` lets the DSP write each new value into a word of the card's memory, `read_words` reads many at once, `unexport` ends it. `host_values` in `status`. No change of the module|feature/host-values 5a1ef77|Simulated (`tests/test_host_values.py`). Card, both: 64 values from two DSPs, 25,000 changes a second, all right, bridge audio exact beside it|
 |Many words of the DSPs in one request, for lights: `peek_many`, for at most the time given, and in `status`|feature/peek-many e6f2ec6|Simulated (`tests/test_peek_many.py`). **Not yet on a card**|
+|Values for many inputs in one request, for signals that a program makes: `set_many`, all or none, never in place of a wire, `set_many` in `status`|feature/set-many|Simulated (`tests/test_set_many.py`). One request for each value: 13,000 a second on both cards, none lost, .3 ms until it is back in the PC. **`set_many` itself not yet on a card**|
 
 ### Compatibility
 
@@ -61,7 +62,7 @@ When you add something: one entry here, with the branch, the reason and how it w
 
 ### Tests
 
-`python3 tests/test_boards.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `test_modular_panels.py`, `test_load_order.py`, `test_host_values.py`, `test_peek_many.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
+`python3 tests/test_boards.py`, `test_control_wires.py`, `test_set_many.py`, `test_bridge.py`, `test_gui.py`, `test_midi_devices.py`, `test_midi_sockets.py`, `test_traces.py`, `test_device_inputs.py`, `test_delay_lines.py`, `test_sync_slots.py`, `test_modular_panels.py`, `test_load_order.py`, `test_host_values.py`, `test_peek_many.py`, `bash tests/kernel/run.sh`. They need the owner's imported DSP files, none is in this repository.
 
 ### Before the pull request
 
