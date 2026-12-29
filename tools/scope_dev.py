@@ -468,6 +468,7 @@ _GO_END_RE = re.compile(rb"\x0c\x00\x00\x00\x06\x01\x00\x00\x04\x00\x00\x00....\
 
 # a ROD*/ROC* class-name record (MFC string); used as resync anchor
 _ANCHOR_RE = re.compile(rb"[\x03-\x1f](?=(ROD|ROC)[A-Za-z0-9_]{1,28})")
+_CLASS_RE = re.compile(rb"RO[DC][A-Za-z0-9_]+")
 
 
 class Parser:
@@ -483,6 +484,7 @@ class Parser:
         self.id_set = {}            # id -> count
         self.resyncing = 0
         self.memo = {}
+        self.defined = None         # ids of all objects of the file, collected when first asked for
 
     # -- generic pieces ------------------------------------------------------
     def classname(self):
@@ -507,9 +509,19 @@ class Parser:
             raise FormatError("reference too long")
         return ids if ids != [0] else None
 
+    def later_ids(self):
+        """Ids behind all class names of the file: a pad can link to an object that comes later (STM 2448)."""
+        if self.defined is None:
+            self.defined, d = set(), self.d
+            for m in _ANCHOR_RE.finditer(d):
+                end = m.end() + d[m.start()]            # by the length of the name: the id may begin with a letter's byte
+                if end + 4 <= len(d) and _CLASS_RE.fullmatch(d, m.end(), end):
+                    self.defined.add(struct.unpack_from("<I", d, end)[0])
+        return self.defined
+
     def known_ref(self, ids):
         """Validation used while resyncing: a routing/pad reference must
-        start with an object id that was already defined."""
+        start with the id of an object of this file."""
         if not ids:
             return False
         if len(ids) > 1:
@@ -517,7 +529,7 @@ class Parser:
             # ids are not defined here; only check plausibility
             # (the last element can carry flags in its top byte, e.g. 0x01000029)
             return 0 < ids[0] < 0x1000000 and all(i for i in ids)
-        return ids[0] in self.id_set
+        return ids[0] in self.id_set or ids[0] in self.later_ids()
 
     def extras(self):
         """RIOObject::ReadExtraBytes (0x10012b20)."""
@@ -1182,6 +1194,12 @@ def load(path):
     return plain, info
 
 
+def check_rest(plain, at):
+    """What follows the root object holds values, no objects. Otherwise the parser lost its way and most is missing."""
+    if re.search(rb"\x07RODBase|\x06RODPad|\x07ROCAtom", plain[at:]):
+        raise FormatError("only the first %d of %d bytes could be read" % (at, len(plain)))
+
+
 def parse_plain(plain, keep_gui=False):
     hdr = parse_header(plain)
     ps = Parser(plain, keep_gui)
@@ -1192,6 +1210,7 @@ def parse_plain(plain, keep_gui=False):
     # records (vtable 0x1a0, not decoded) terminated by u32 0xfffffffd
     tail = len(plain) - ps.r.p
     if tail >= 4 and plain[-4:] == b"\xfd\xff\xff\xff":
+        check_rest(plain, ps.r.p)
         ps.stats["refparams_bytes"] = tail - 4
         tail = 0
     return hdr, root, tail, ps
