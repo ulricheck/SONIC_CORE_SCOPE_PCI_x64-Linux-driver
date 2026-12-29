@@ -583,7 +583,7 @@ are still equal get the script input name, or `#n`. `structure: true` marks a co
   the previous structure is rebuilt.
 - Placement (`_place`): the whole device goes on the least loaded DSP if it fits. Otherwise the module tree is
   split by sub-trees, so a mixer channel group stays together. Cross-DSP sync wires need a slot in the source
-  DSP's sync block (about 11 per DSP).
+  DSP's sync block (28 per DSP on a Pulsar II, 18 on a Scope card).
 - pulsard re-uses the sync slots of unloaded modules. pulsar_modules never frees them.
 - Projects store `structure: {"@connected": [...]}`.
 - Measured cycles at 48 kHz (budget ≈ 937 per DSP with the 25 % reserve), see the pulsard report in the

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
@@ -431,7 +432,30 @@ class Linker(unittest.TestCase):
         osc, vca = load("MMOSC6.dsp", 13), load("LINVOL.dsp", 4)
         rack.connect(osc, 0, vca, 0)
         self.assertEqual(vca.inputs[0], osc.sync_slots[0])
-        self.assertTrue(pm.COMM_BASE + 13 * pm.TCB_SPAN <= vca.inputs[0] < pm.SYNCPC_LIMIT)
+        self.assertTrue(rack.dsp[13].tcb_base < vca.inputs[0] < pm.SYNCPC_LIMIT)
+
+    def test_sync_blocks_fill_the_area_and_never_meet(self):
+        for t, each, last in ((boards.PULSAR2, 28, 156), (boards.SCOPE, 18, 30)):
+            dsps = pm.Rack(DSP_DIR, t).dsp
+            self.assertEqual([d.tcb_room() for d in dsps], [each] * (t.num_dsp - 1) + [last])
+            end = pm.COMM_BASE
+            for d in dsps:
+                self.assertEqual((d.tcb_base >= end, d.tcb_base % 2), (True, 0))
+                count = 3 + d.tcb_room()
+                end = d.tcb_base + 2 * count + 2                  # header, slots and end mark, two words each
+                self.assertLess(count - 3 if d is not dsps[-1] else 0, 32)   # the length in a bus header has five bits
+            self.assertLessEqual(end, pm.SYNCPC_LIMIT)
+
+    def test_boot_tells_every_dsp_its_block(self):
+        for name in ("pulsar2", "scope"):
+            t = boards.TYPES[name]
+            b, ok, handles = boot(name, pcm=True)
+            self.assertTrue(ok)
+            sent = []
+            with mock.patch.object(b, "sysmsg", lambda d, kind, a, addr, *more: sent.append((d, kind, a, addr)) or True):
+                b.tcb_init()
+            # from the last DSP down: a block that moves up never lands on one that has not moved yet
+            self.assertEqual(sent, [(d, 0xB, 3, pm.COMM_BASE + t.sync_span * d) for d in reversed(range(t.num_dsp))])
 
     def test_only_the_last_dsp_reaches_the_pc_window(self):
         for t in (boards.PULSAR2, boards.SCOPE):

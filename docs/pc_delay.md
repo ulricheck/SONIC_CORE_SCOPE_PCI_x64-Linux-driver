@@ -263,7 +263,7 @@ struct pulsar_delay_alloc {            /* PULSAR_IOCTL_DELAY_ALLOC  _IOWR('P', 0
   kernel delay and the host dwords. `devices` hides delay devices if the running module has no delay ioctls
   (cache file bumped to `devices-v2.json`).
 * `pulsar_modules.py`: DSP5's sync block may grow up to 0xC300 (the comm area after DSP5's block is unused,
-  and capture slots go up to 0x17F = (0xC2FE − 0xC000)/2) [L]. Other DSPs keep 11 free comm slots, so pulsard
+  and capture slots go up to 0x17F = (0xC2FE − 0xC000)/2) [L]. Other DSPs keep 18 free comm slots (28 on a Pulsar II), so pulsard
   puts devices with more than 8 delay lines on DSP5 when it has the cycles (MasterVerb: 13 lines, 689 cycles;
   MasterVerb Pro: 14 lines, 920 cycles).
 

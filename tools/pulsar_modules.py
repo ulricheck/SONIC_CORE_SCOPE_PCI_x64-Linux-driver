@@ -43,8 +43,7 @@ DEFAULT_DSP_DIR = os.environ.get("PULSAR_DSP_DIR") or os.path.join(
 
 PM_START, PM_SIZE = 0x8000, 0x1800      # pluto vt+0xd8/+0xdc  -> PM heap 0x8000..0x97FF
 DM_START, DM_SIZE = 0xC400, 0x1C00      # pluto vt+0xe0/+0xe4  -> DM heap 0xC400..0xDFFF
-COMM_BASE = 0xC080                      # pluto vt+0xf8: sync-output (TCB) block of DSP d = COMM_BASE + 0x20*d
-TCB_SPAN = 0x20                         # words per DSP block before a neighbour block must be moved
+COMM_BASE = 0xC080                      # pluto vt+0xf8: sync-output (TCB) block of DSP d = COMM_BASE + BoardType.sync_span*d
 SYNCPC_LIMIT = 0xC300                    # PC window (SYNCPC_MEMBASE): end of the DSP comm area
 CODEBUF_LEN = 0x60                      # OS codeBuf: 96 DM words (max patch addresses per sysmsg 6)
 CLEARMEM_MIN = 0x20                     # UploadData uses sysmsg 0x11 for all-zero blocks longer than this
@@ -385,7 +384,7 @@ class _LibEntry:
 # ============================================================================ per-DSP linker / chain state
 
 class PlutoDsp:
-    def __init__(self, os_path, dspno, dsp_dir=None, last=5):
+    def __init__(self, os_path, dspno, dsp_dir=None, last=5, sync_span=0x20):
         self.dspno = dspno
         self.last = last                      # number of the last DSP on the board
         self.os_path = os_path
@@ -400,8 +399,9 @@ class PlutoDsp:
                 raise LinkError("kernel %s does not fit" % os_path)
         self.libtab = []
         self.modules = []                     # host list order = sync/async chain order
-        # sync-output (TCB) block as left by boot (tcb_init: sysmsg 0xB, count 3, base 0xC080+0x20*d)
-        self.tcb_base = COMM_BASE + TCB_SPAN * dspno
+        # sync-output (TCB) block as left by boot (tcb_init: sysmsg 0xB, count 3)
+        self.tcb_span = sync_span
+        self.tcb_base = COMM_BASE + sync_span * dspno
         self.tcb_count = 3
         self._libraries = None
         self.placed_syms = []                 # (space, addr, name) of relocated module/library symbols
@@ -736,8 +736,8 @@ class PlutoDsp:
         word clock). Returns (slot, ops). Must be done before link time, or the running code is re-patched."""
         if mod.sync_slots[j] >= 0:
             return mod.sync_slots[j], []
-        if self.tcb_base + 2 * (self.tcb_count + 1) + 1 >= self.tcb_base_limit():
-            raise LinkError("DSP%d: sync block full (moving neighbour blocks is not implemented)" % self.dspno)
+        if self.tcb_room() <= 0:
+            raise LinkError("DSP%d: sync block full" % self.dspno)
         self.tcb_count += 1
         slot = self.tcb_base - 4 + 2 * self.tcb_count
         mod.sync_slots[j] = slot
@@ -749,12 +749,16 @@ class PlutoDsp:
                                       (mod.name, j, slot)))
         return slot, ops
 
+    def tcb_room(self):
+        """How many more outputs fit into the block, with its header and end mark."""
+        return (self.tcb_base_limit() - self.tcb_base - 2) // 2 - self.tcb_count
+
     def tcb_base_limit(self):
         # The last DSP's block can grow into the unused comm area up to the PC window (0xC300) without
         # moving a neighbour: room for the many capture slots of SCOPE reverbs (docs/pc_delay.md §6) [L].
         if self.dspno == self.last:
             return SYNCPC_LIMIT
-        return COMM_BASE + TCB_SPAN * (self.dspno + 1)
+        return self.tcb_base + self.tcb_span
 
     # ---- inputs (FUN_10c1b8f0) [C]
     def link_input(self, mod, i, addr, label=None):
@@ -778,7 +782,7 @@ class Rack:
 
     def __init__(self, dsp_dir=DEFAULT_DSP_DIR, board=boards.PULSAR2):
         self.board = board
-        self.dsp = [PlutoDsp(board.os_image(dsp_dir, d), d, dsp_dir, board.num_dsp - 1)
+        self.dsp = [PlutoDsp(board.os_image(dsp_dir, d), d, dsp_dir, board.num_dsp - 1, board.sync_span)
                     for d in range(board.num_dsp)]
 
     def load(self, path, dsp, **kw):

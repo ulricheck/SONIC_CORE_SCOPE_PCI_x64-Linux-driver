@@ -60,6 +60,20 @@ class Slots(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "sync block full"):
             self.g.connect(self.module(A), 0, self.module(B), 0)
 
+    def test_status_says_how_many(self):
+        self.assertEqual([d["sync_slots"] for d in self.g.status()["dsps"]], [18] * 13 + [30])
+
+    def test_the_bus_is_not_overfilled(self):
+        """At 96 kHz it carries fewer words in a sample than the blocks have room for."""
+        used = lambda: sum(d.tcb_count - 3 for d in self.g.rack.dsp)
+        self.assertEqual(self.g.bus_words(44100), 472)
+        self.assertEqual(self.g.bus_words(48000), 417)
+        self.assertGreater(self.g.bus_words(48000), 128 + 13 * 18 + 30)       # so there the blocks are the limit
+        with mock.patch.object(self.g, "bus_words", lambda rate=None, n=self.g.pc_window() + used() + 2: n):
+            self.g.connect(self.module(A), 0, self.module(B), 0)
+            with self.assertRaisesRegex(Exception, "bus between the DSPs is full"):
+                self.g.connect(self.module(A), 0, self.module(B), 0)
+
     def test_a_pulled_wire_gives_its_slot(self):
         pairs = self.fill()
         s, r = pairs[3]

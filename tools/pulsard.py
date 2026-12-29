@@ -289,7 +289,7 @@ class Graph:
         for d in self.rack.dsp:
             d.alloc_sync_output = self._reuse_sync_slot(d, d.alloc_sync_output)
 
-    # ---- cross-DSP sync slots: pulsar_modules never gives a slot back (tcb_count only grows, 11 per DSP);
+    # ---- cross-DSP sync slots: pulsar_modules never gives a slot back (tcb_count only grows);
     # pulsard keeps the slots of unloaded modules and hands them out again (their readers were re-linked). When a DSP
     # has none left, an output that no other DSP and nothing in the PC reads any more goes back to its own word.
     def _reuse_sync_slot(self, d, orig):
@@ -299,6 +299,8 @@ class Graph:
             ops = []
             if mod.sync_slots[j] < 0 and not pool and not self._fresh_slots(d):
                 ops = self._take_slot_back(d)
+            if mod.sync_slots[j] < 0 and not pool and d.tcb_room() > 0 and not self._fresh_slots(d):
+                raise GraphError("DSP%d: the bus between the DSPs is full at %d Hz" % (d.dspno, self.rate))
             if mod.sync_slots[j] >= 0 or not pool:
                 return orig(mod, j)
             slot = pool.pop(0)
@@ -310,13 +312,20 @@ class Graph:
             return slot, ops
         return alloc
 
-    @staticmethod
-    def _fresh_slots(d):
+    def _fresh_slots(self, d):
         """How often the sync block of a DSP can still grow."""
-        lim, c = d.tcb_base_limit(), d.tcb_count
-        while d.tcb_base + 2 * (c + 1) + 1 < lim:
-            c += 1
-        return c - d.tcb_count
+        used = sum(x.tcb_count - 3 for x in self.rack.dsp)
+        return max(0, min(d.tcb_room(), self.bus_words() - 1 - self.pc_window() - used))
+
+    def bus_words(self, rate=None):
+        """What the bus between the DSPs carries in one sample: 30 million words a second, less what the DSPs and their messages need."""
+        return int(30e6 / (rate or self.rate) - 8 * len(self.rack.dsp) - 29 - 67)
+
+    def pc_window(self):
+        """Words the PC sends in one sample: all slots up to the last one that anything may use."""
+        slots = [*pl.PLAY_SLOTS, *pl.BRIDGE_PLAY_SLOTS[:len(self.bridge_cap)], *[pdl.GLIDE_SLOTS[k] for k in self.delay_lines],
+                 *[s for n in self.nodes.values() if n.kind == "pc_delay" for s in n.pcd.tap_slots]]
+        return max(slots) - pl.PLAY_SLOTS[0] + 1
 
     def _idle_slots(self, dspno):
         """(module, output) whose slot only modules on its own DSP read, or nobody."""
@@ -371,6 +380,7 @@ class Graph:
         for d in self.rack.dsp:
             cyc = sum(mod_cycles(m) for m in d.modules)
             out.append({"dsp": d.dspno, "modules": len(d.modules), "cycles": cyc, "budget": budget,
+                        "sync_slots": d.tcb_count - 3 + d.tcb_room(),      # outputs it can send to other DSPs, used ones too
                         "pm_free": sum(n for _, n in d.pm.free_ranges()),
                         "dm_free": sum(n for _, n in d.dm.free_ranges())})
         return out
