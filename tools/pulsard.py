@@ -18,7 +18,7 @@ line in each direction. Requests: {"cmd": NAME, ...}; replies: {"ok": true, ...}
   connect src out dst in                  wire output `out` of src to input `in` of dst
   disconnect dst in                       input back to silence
   set id in value                         feed an input with a constant (raw 32-bit, e.g. 1.31 gain)
-  set_many [[id, in, value], ...]         the same for many inputs that change all the time. Not for inputs with a wire
+  set_many [[id, in, value], ...]         for inputs that have a value and change all the time. `status` keeps the value of `set`
   save_project                            the current rack as a project (modules, changed wires, values, gui)
   load_project project                    reset, then rebuild the rack from a project; returns id map + errors
   reset                                   back to the base configuration
@@ -859,18 +859,16 @@ class Graph:
         self.values[(nid, inp)] = int(value) & 0xFFFFFFFF
 
     def set_many(self, values):
-        """[[id, input, value], ...] for inputs that a program moves all the time. All or none. An input with a wire keeps it: such
-        a request may come late, after a change of the graph. Not saved until something else is."""
-        for nid, i, _ in values:
-            n = self.node(nid)
-            if n.kind != "module" or n.fixed or n.parent is not None:
-                raise GraphError("%s has no inputs for this" % nid)
-            if not 0 <= i < n.mod.cls.numIn:
-                raise GraphError("%s has no input %s" % (nid, i))
-            if (nid, i) in self.wires:
-                raise GraphError("%s: a wire feeds input %d" % (nid, i))
+        """[[id, input, value], ...] for inputs that a program moves all the time. All or none. Only inputs that have a value from
+        `set`: a request may come late, after a change of the graph, and must not take the place of a wire. `status` and projects
+        keep the value of `set`."""
+        ops = []
         for nid, i, v in values:
-            self.set_value(nid, i, v)
+            n = self.node(nid)
+            if n.kind != "module" or n.fixed or n.parent is not None or (nid, i) not in self.values:
+                raise GraphError("%s: input %s has no value to move" % (nid, i))
+            ops += self.rack.set_in_pad(n.mod, i, v & 0xFFFFFFFF)
+        self.execute(ops)
 
     def unload(self, nid, _inner=False):
         n = self.node(nid)
