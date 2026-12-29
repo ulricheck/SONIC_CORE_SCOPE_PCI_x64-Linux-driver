@@ -28,12 +28,18 @@ class SetMany(unittest.TestCase):
     def test_each_value_to_its_input_in_order(self):
         self.g.set_many([[i, 0, 10 + k] for k, i in enumerate(self.ids)] + [[self.ids[0], 0, -1]])
         self.assertEqual(self.sent, [(*self.place(i), 10 + k) for k, i in enumerate(self.ids)] + [(*self.place(self.ids[0]), 0xFFFFFFFF)])
-        shown = {v["id"]: v["value"] for v in self.g.status()["values"]}
-        self.assertEqual([shown[i] for i in self.ids], [0xFFFFFFFF, 11, 12])
+
+    def test_status_and_project_keep_the_value_of_set(self):              # what moves all the time is not part of the graph
+        self.g.set_many([[i, 0, 7] for i in self.ids])
+        self.assertEqual([v["value"] for v in self.g.status()["values"] if v["id"] in self.ids], [0, 0, 0])
+
+    def test_only_inputs_that_have_a_value(self):                         # so it never takes memory
+        new = self.g.load("ASYN2SYN.dsp")
+        self.sent.clear()
+        self.assertRaises(pulsard.GraphError, self.g.set_many, [[self.ids[0], 0, 5], [new, 0, 5]])
+        self.assertEqual(self.sent, [])
 
     def test_all_or_nothing(self):
-        other = self.g.load("ASYN2SYN.dsp")
-        self.g.connect(self.ids[0], 0, other, 0) if self.g.nodes[other].mod.cls.pads[0].sync else None
         fixed = next(i for i, n in self.g.nodes.items() if n.fixed and n.kind == "module")
         self.sent.clear()
         for bad in (["nothing", 0, 1], [self.ids[1], 99, 1], [self.ids[1], -1, 1], [fixed, 0, 1]):
