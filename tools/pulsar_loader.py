@@ -409,6 +409,7 @@ class Board(ClockMixin):
         self.fifo_wr = 0                # kernel ring state (IOCTL 0x1d20ac)
         self.state = [0] * self.type.num_dsp      # board+0x11c: 0 = reset, 1 = booting, 2 = OS running
         self.msgbuf = []                # board+0x19c, max 0x3e dwords
+        self.held = None                # words of several commands that go to the card at once
         self.force_wrap = False         # board+0xac0
         self.sleep = (lambda ms: None) if dry_run else sim_sleep_ms
         self.sysmsg_addr = [None] * self.type.num_dsp   # OS symbol sysMsg per DSP
@@ -486,8 +487,11 @@ class Board(ClockMixin):
         if not batch:
             if wrap:
                 self.msgbuf.append(0)
-            self.fifo_send(self.msgbuf)
-            self.msgbuf = []
+            words, self.msgbuf = self.msgbuf, []
+            if self.held is None:
+                self.fifo_send(words)
+            else:
+                self.held += words
 
     # ---- IOP register write, FUN_10c2d180
     def iop(self, dsp, reg, val, batch=False):
@@ -499,6 +503,18 @@ class Board(ClockMixin):
         if self.verbose:
             print("DSP%x: SetValue (0x%x, 0x%x)" % (dsp, addr, val))
         self.send_msg(((dsp | 0x10) << 21) | addr, [val])
+
+    def set_both(self, dsp, addr, val):
+        """The two halves of a sync value: the same commands as two set_value, sent at once. With more than a sample between them
+        the module would hear a change as new, old, new (seen on a Pulsar II, about every other time)."""
+        self.held = []
+        try:
+            self.set_value(dsp, addr, val)
+            self.set_value(dsp, addr + 1, val)
+            words = self.held
+        finally:
+            self.held = None
+        self.fifo_send(words)
 
     # ---- UploadCode, FUN_10c2d310 (states 0, 1 and 2)
     def upload_code(self, dsp, data, addr, n):

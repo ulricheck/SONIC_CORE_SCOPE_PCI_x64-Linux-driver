@@ -15,6 +15,7 @@ just print the ops with `format_ops()`.
     ("code",   dsp, addr, data_bytes, label)    UploadCode: 6 bytes per 48-bit instruction (state 2 path)
     ("data",   dsp, addr, [u32...],   label)    UploadData (40-bit DM words cut to their top 32 bits)
     ("set",    dsp, addr, value,      label)    SetValue
+    ("both",   dsp, addr, value,      label)    SetValue for addr and addr + 1 in one message
     ("sysmsg", dsp, type, a, b,       label)    sysmsg {a, b, type} at sysMsg+1, wait for the ack
     ("patch",  dsp, [pm_addr...], value, label) UploadData(list -> codeBuf) + sysmsg 6 (low 16 bits := value)
 
@@ -896,13 +897,9 @@ class Rack:
             if slot < 0:
                 raise LinkError("DSP%d: no DM for an input value" % d.dspno)
             mod.value_slots[i] = slot
-            ops.append(("set", d.dspno, slot, value, "%s.%s value" % (mod.name, pad.short or i)))
-            if pad.sync:
-                ops.append(("set", d.dspno, slot + 1, value, "%s.%s value (2nd half)" % (mod.name, pad.short)))
+            ops.append(("both" if pad.sync else "set", d.dspno, slot, value, "%s.%s value" % (mod.name, pad.short or i)))
             return ops + self.link_input(mod, i, slot)
-        ops.append(("set", d.dspno, slot, value, "%s.%s value" % (mod.name, pad.short or i)))
-        if pad.sync:
-            ops.append(("set", d.dspno, slot + 1, value, "%s.%s value (2nd half)" % (mod.name, pad.short)))
+        ops.append(("both" if pad.sync else "set", d.dspno, slot, value, "%s.%s value" % (mod.name, pad.short or i)))
         if mod.inputs.get(i) != slot:            # a wire has been here since the slot was made
             ops += self.link_input(mod, i, slot)
         return ops
@@ -942,6 +939,8 @@ def execute(board, ops, sysmsg_addr=None):
                 board.upload_data(dsp, words, addr)
         elif kind == "set":
             board.set_value(dsp, op[2], op[3])
+        elif kind == "both":
+            board.set_both(dsp, op[2], op[3])
         elif kind == "sysmsg":
             _sysmsg(board, dsp, op[2], op[3], op[4])
         elif kind == "sleep":
@@ -969,6 +968,8 @@ def format_ops(ops):
             out.append("DSP%d UploadData 0x%04X %4d words  %s" % (d, op[2], len(op[3]), op[4]))
         elif k == "set":
             out.append("DSP%d SetValue   0x%04X = 0x%08X  %s" % (d, op[2], op[3] & 0xFFFFFFFF, op[4]))
+        elif k == "both":
+            out.append("DSP%d SetValue   0x%04X = 0x%08X  %s (both halves)" % (d, op[2], op[3] & 0xFFFFFFFF, op[4]))
         elif k == "sysmsg":
             out.append("DSP%d sysmsg %-3s a=0x%X b=0x%X  %s" % (d, "0x%x" % op[2], op[3], op[4] & 0xFFFFFFFF, op[5]))
         elif k == "sleep":
